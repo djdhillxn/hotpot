@@ -1,0 +1,105 @@
+"""The citation step: numbering, parsing, fallbacks, and both systems end to end."""
+
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+from agent.baseline_rag import run_single_pass_rag
+from agent.citation import add_citation_step, format_citation_request, parse_citation_output
+from agent.engine import run_react_agent
+from tools.local_retriever import LocalHotpotRetriever
+
+QUESTION = "Were Scott Derrickson and Ed Wood born in the same state?"
+CONTEXT = [
+    {"title": "Scott Derrickson", "sentences": [
+        "Scott Derrickson (born July 16, 1966) is an American filmmaker.",
+        " He was born in Denver, Colorado.",
+    ]},
+    {"title": "Ed Wood", "sentences": [
+        "Edward Davis Wood Jr. was an American filmmaker.",
+        "He was born in Poughkeepsie, New York.",
+    ]},
+]
+
+
+def _retriever():
+    return LocalHotpotRetriever(context_paragraphs=CONTEXT)
+
+
+def test_request_numbers_sentences_across_pages_and_maps_back_to_corpus_ids():
+    request, numbered = format_citation_request(
+        "Who?", "AT&T", [("AT&amp;T", ["AT&amp;T is a company.", "  ", " It is big."]), ("Ed Wood", ["Ed."])]
+    )
+    assert request.splitlines() == [
+        "Question: Who?", "Answer: AT&T",
+        "Page: AT&T", "[1] AT&T is a company.", "[2] It is big.",
+        "Page: Ed Wood", "[3] Ed.",
+    ]
+    # Entities are decoded for the model only; the pairs keep the corpus title and sent_id.
+    assert numbered == {1: ["AT&amp;T", 0], 2: ["AT&amp;T", 2], 3: ["Ed Wood", 0]}
+
+
+def test_parse_reads_json_in_prose_and_ignores_numbers_not_shown():
+    numbered = {1: ["A", 0], 2: ["A", 1], 3: ["B", 0]}
+    reply = 'Here you go:\n```json\n{"sentences": [3, "1", 3, 99]}\n```'
+    assert parse_citation_output(reply, numbered) == [["B", 0], ["A", 0]]
+    assert parse_citation_output("[2, 3]", numbered) == [["A", 1], ["B", 0]]
+    assert parse_citation_output('{"answer": "no"}', numbered) == []
+    assert parse_citation_output("I cannot tell.", numbered) == []
+
+
+def test_citation_step_reads_full_intros_and_keeps_the_systems_own_citations():
+    state = {
+        "question": QUESTION,
+        "final_answer": "no",
+        "predicted_supporting_facts": [["Scott Derrickson", 1]],
+        "observed_supporting_facts": [["Scott Derrickson", 1], ["Ed Wood", 1]],  # part of each page shown
+    }
+    state = add_citation_step(state, FakeListChatModel(responses=['{"sentences": [1, 3]}']), _retriever())
+
+    assert state["predicted_supporting_facts"] == [["Scott Derrickson", 0], ["Ed Wood", 0]]
+    assert state["agent_supporting_facts"] == [["Scott Derrickson", 1]]
+    assert state["observed_supporting_facts"] == [
+        ["Scott Derrickson", 1], ["Ed Wood", 1], ["Scott Derrickson", 0], ["Ed Wood", 0],
+    ]
+    citation = state["citation"]
+    assert citation["raw_model_output"] == '{"sentences": [1, 3]}'
+    assert (citation["candidate_pages"], citation["candidate_sentences"]) == (2, 4)
+    assert {"llm_latency_seconds", "llm_usage"} <= citation.keys()
+
+
+def test_citation_step_falls_back_or_is_skipped():
+    def finished(answer):
+        return {
+            "question": QUESTION,
+            "final_answer": answer,
+            "predicted_supporting_facts": [["Ed Wood", 1]],
+            "observed_supporting_facts": [["Ed Wood", 1]],
+        }
+
+    unusable = add_citation_step(finished("no"), FakeListChatModel(responses=["It is clear."]), _retriever())
+    assert unusable["predicted_supporting_facts"] == [["Ed Wood", 1]]  # the system's own citations stand
+    assert unusable["citation"]["supporting_facts"] == []
+
+    never_called = FakeListChatModel(responses=[])  # would raise if invoked
+    assert "citation" not in add_citation_step(finished(""), never_called, _retriever())
+    assert "citation" not in add_citation_step(finished("no"), never_called, object())  # e.g. live Wikipedia
+
+
+def test_both_systems_run_the_citation_step_when_asked():
+    react_llm = FakeListChatModel(responses=[
+        "Thought: I need Scott Derrickson.\nAction: search[Scott Derrickson]",
+        "Thought: Now Ed Wood.\nAction: search[Ed Wood]",
+        'Thought: Denver and Poughkeepsie differ.\nAction: finish[no]\nSupport: [["Scott Derrickson", 1]]',
+        '{"sentences": [2, 4]}',
+    ])
+    state = run_react_agent(QUESTION, react_llm, _retriever(), cite=True)
+    assert state["final_answer"] == "no"
+    assert state["agent_supporting_facts"] == [["Scott Derrickson", 1]]
+    assert state["predicted_supporting_facts"] == [["Scott Derrickson", 1], ["Ed Wood", 1]]
+
+    baseline_llm = FakeListChatModel(responses=[
+        '{"answer": "no", "supporting_facts": [["Scott Derrickson", 0]]}',
+        '{"sentences": [2]}',
+    ])
+    state = run_single_pass_rag(QUESTION, baseline_llm, _retriever(), cite=True)
+    assert state["agent_supporting_facts"] == [["Scott Derrickson", 0]]
+    assert state["predicted_supporting_facts"] == [["Scott Derrickson", 1]]

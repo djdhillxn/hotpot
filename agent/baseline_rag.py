@@ -1,5 +1,6 @@
 import time
 
+from agent.citation import add_citation_step
 from agent.parser import parse_baseline_output, parse_llm_usage
 from agent.state import create_initial_state
 from tools.wikipedia import WikipediaToolSet
@@ -34,8 +35,11 @@ Question: {question}
 """
 
 
-def run_single_pass_rag(question, llm, toolset=None):
-    """Execute the one-retrieval, one-generation RAG baseline."""
+def run_single_pass_rag(question, llm, toolset=None, cite=False):
+    """Execute the one-retrieval, one-generation RAG baseline.
+
+    With cite=True the citation step then picks the supporting facts, as for ReAct.
+    """
     if toolset is None:
         toolset = WikipediaToolSet()
     elif hasattr(toolset, "reset"):
@@ -105,4 +109,6 @@ def run_single_pass_rag(question, llm, toolset=None):
         for page in visited_pages
     ] or [{"source": "Question", "target": "Context", "label": "Single-pass retrieval"}]
 
+    if cite:
+        state = add_citation_step(state, llm, toolset)
     return state

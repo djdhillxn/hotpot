@@ -4,6 +4,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import StateGraph, END
 
 from agent.prompt import REACT_SYSTEM_PROMPT, FORCED_SYNTHESIS_PROMPT_SYSTEM
+from agent.citation import add_citation_step
 from agent.parser import parse_llm_usage, parse_react_output, parse_supporting_facts, _canonical_answer_text
 from agent.state import create_initial_state
 from tools.wikipedia import WikipediaToolSet
@@ -357,7 +358,8 @@ def get_compiled_react_agent_graph(llm, max_hops=MAX_AGENT_HOPS):
     return graph
 
 
-def run_react_agent(question, llm, toolset=None, max_hops=MAX_AGENT_HOPS):
+def run_react_agent(question, llm, toolset=None, max_hops=MAX_AGENT_HOPS, cite=False):
+    """Run the ReAct loop; with cite=True the citation step then picks the supporting facts."""
     if toolset is None:
         toolset = WikipediaToolSet()
     elif hasattr(toolset, "reset"):
@@ -367,4 +369,6 @@ def run_react_agent(question, llm, toolset=None, max_hops=MAX_AGENT_HOPS):
     initial_state = create_initial_state(question)
     initial_state["toolset"] = toolset
     final_state = graph.invoke(initial_state)
+    if cite:
+        final_state = add_citation_step(final_state, llm, toolset)
     return final_state

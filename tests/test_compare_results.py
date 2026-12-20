@@ -6,6 +6,7 @@ import unittest
 from eval.compare_results import (
     ComparisonValidationError,
     compare_results,
+    validate_protocol_contracts,
     validate_record_alignment,
 )
 
@@ -90,6 +91,17 @@ class TestCompareResults(unittest.TestCase):
                 "working_evidence_policy": "lookup_protected_then_within_search_sentence_rank",
             })
         return manifest
+
+    def test_protocol_requires_both_runs_to_agree_on_the_citation_step(self):
+        baseline = self._manifest("single_pass_rag", 30)
+        react = self._manifest("react", 80)
+        baseline.update({"citation_step": True, "generation_calls_per_question": 2})
+        react["citation_step"] = True
+        self.assertTrue(validate_protocol_contracts(baseline, react)["citation_step"])
+
+        react["citation_step"] = False
+        with self.assertRaises(ComparisonValidationError):
+            validate_protocol_contracts(baseline, react)
 
     def test_record_alignment_rejects_gold_mismatch(self):
         baseline = [self._record("q1", "bridge", False, False, 0.0, 1.0, 1)]

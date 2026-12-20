@@ -40,6 +40,8 @@ flowchart LR
     Tools -->|"next search"| BM25
     Tools -->|"lookup current page"| Current
 
-    OneShot --> Output["Answer + supporting facts"]
-    Reason -->|"finish[...] or hop-budget synthesis"| Output
+    Cite["Citation step<br/>one Qwen call picks the supporting<br/>sentences from all pages shown"]
+    OneShot -->|"answer"| Cite
+    Reason -->|"finish[...] or hop-budget synthesis"| Cite
+    Cite --> Output["Answer + supporting facts"]
     Output --> Eval["HotpotQA answer / support / joint EM & F1"]

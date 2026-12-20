@@ -273,6 +273,31 @@ def test_reranked_baseline_scores_fifteen_pages_and_exposes_complete_top_seven_o
     assert "Doc 8" not in observation
 
 
+def test_sessions_return_full_intros_of_pages_they_showed_for_the_citation_step():
+    question = 'Who did "Weird Al" Yankovic parody?'
+    hits = [
+        _hit("1", '"Weird Al" Yankovic', ["Alfred Yankovic is a musician.", "", "He parodies songs."], 1),
+        _hit("2", "Parody music", ["Parody music imitates songs."], 2),
+    ]
+    backend = LocalRerankBackend(
+        {question: hits},
+        {(question, "1"): 2.0, (question, "2"): 1.0},
+        exact_docs={"Michael Jackson": {"title": "Michael Jackson", "sentences": ["He sang."]}},
+    )
+    baseline = FullWikiRerankedBaselineRetriever(backend, rerank_top_k=2, output_top_k=2)
+    react = FullWikiRetriever(backend, search_top_k=2, local_rerank_page_count=2, question=question)
+    for session in (baseline, react):
+        session.search(question)
+        # A blank sentence keeps its slot, so list positions stay HotpotQA sent_ids.
+        assert session.page_sentences('"Weird Al" Yankovic') == [
+            "Alfred Yankovic is a musician.", "", "He parodies songs.",
+        ]
+        assert session.page_sentences("Michael Jackson") == ["He sang."]  # not fetched: title lookup
+        assert session.page_sentences("No such page") is None
+        session.reset()
+        assert session.page_sentences('"Weird Al" Yankovic') is None
+
+
 def test_local_page_reranking_is_query_local_and_old_memory_cannot_hijack_current_page():
     question = "Who connects the two facts?"
     first_hits = [

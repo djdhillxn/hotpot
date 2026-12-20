@@ -363,7 +363,3 @@ class CrossEncoderReranker:
             "training_corpus_note": "BAAI/bge-reranker-base cross-encoder; no HotpotQA labels used by this project",
         }
 
-
-
-# Backward-compatible import alias for older tests/scripts.
-CrossEncoderEvidenceReranker = CrossEncoderReranker

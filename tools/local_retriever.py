@@ -15,6 +15,11 @@ class LocalHotpotRetriever:
         self.current_title = None
         self.last_result = None
 
+    def page_sentences(self, title):
+        """All sentences of a context page, indexed by HotpotQA sent_id (None if unknown)."""
+        page = self.corpus.get(str(title).lower())
+        return list(page["sentences"]) if page else None
+
     def load_context(self, paragraphs):
         self.corpus.clear()
         if not paragraphs:

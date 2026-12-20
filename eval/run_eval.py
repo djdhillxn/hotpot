@@ -52,8 +52,9 @@ SYSTEMS = ("react", "baseline")
 RUNNER_NAMES = {"react": "react", "baseline": "single_pass_rag"}  # checked by compare_results.py
 RUN_LABELS = {"react": "ReAct Agent", "baseline": "Reranked Single-Pass RAG Baseline"}
 RECORDS_FILE = "trajectories.jsonl"
-TRACE_FIELDS = ("steps", "evidence_graph", "active_memory_snippets")  # kept out of results.json
+TRACE_FIELDS = ("steps", "evidence_graph", "active_memory_snippets", "citation")  # kept out of results.json
 RESUMABLE_CHANGES = {"concurrency", "api_base", "index_dir"}  # may differ between sessions of one run
+AGENT_CITATION_METRICS = ("sp_em", "sp_f1", "joint_em", "joint_f1")
 
 DEFAULTS = {
     "model_name": config.LLM_MODEL_NAME,
@@ -74,6 +75,7 @@ DEFAULTS = {
     "local_reranker_batch_size": config.REACT_LOCAL_RERANKER_BATCH_SIZE,
     "baseline_rerank_top_k": config.BASELINE_RERANK_TOP_K,
     "baseline_top_k": config.BASELINE_SEARCH_TOP_K,
+    "citation_step": True,  # a separate model call picks the supporting facts (agent/citation.py)
     "max_tool_steps": config.MAX_AGENT_HOPS,
     "react_top_k": config.REACT_SEARCH_TOP_K,
     "local_rerank_page_count": config.REACT_LOCAL_RERANK_PAGE_COUNT,
@@ -193,12 +195,13 @@ def load_runner(system):
         from agent.baseline_rag import run_single_pass_rag
 
         return lambda question, llm, toolset, settings: run_single_pass_rag(
-            question=question, llm=llm, toolset=toolset
+            question=question, llm=llm, toolset=toolset, cite=settings["citation_step"]
         )
     from agent.engine import run_react_agent
 
     return lambda question, llm, toolset, settings: run_react_agent(
-        question=question, llm=llm, toolset=toolset, max_hops=settings["max_tool_steps"]
+        question=question, llm=llm, toolset=toolset, max_hops=settings["max_tool_steps"],
+        cite=settings["citation_step"],
     )
 
 
@@ -245,6 +248,7 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
     """One saved line of trajectories.jsonl; results.json is these minus TRACE_FIELDS."""
     state = state or {}
     steps = state.get("steps") or []
+    citation = state.get("citation")
     record = {
         "id": question_id(sample, idx),
         "idx": idx,
@@ -258,12 +262,14 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
         "visited_pages": state.get("visited_pages") or [],
         "step_count": state.get("step_count", 0),
         "latency": round(latency, 3),
-        "usage": usage_from_steps(steps),
+        "usage": usage_from_steps(steps + ([citation] if citation else [])),
         "failed": error is not None,
         "error": None if error is None else str(error),
         "timestamp": datetime.now().isoformat(),
     }
     record["invalid_supporting_fact_count"] = len(record["invalid_supporting_facts"])
+    if citation:  # the system's own citations, before the citation step replaced them
+        record["agent_supporting_facts"] = state.get("agent_supporting_facts") or []
 
     if labeled:
         gold_facts = sample.get("supporting_facts") or []
@@ -281,6 +287,10 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
         ))
         record["gold_answer"] = sample.get("answer", "")
         record["gold_supporting_facts"] = gold_facts
+        if citation:  # same answer scored with the system's own citations: a free ablation
+            own = evaluate_prediction(record["pred_answer"], record["gold_answer"],
+                                      record["agent_supporting_facts"], gold_facts)
+            record.update({f"agent_{key}": own[key] for key in AGENT_CITATION_METRICS})
         record.update(observed_evidence_diagnostics(
             gold_facts, gold_titles, record["observed_supporting_facts"], record["visited_pages"]
         ))
@@ -289,6 +299,8 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
     if toolset is not None and hasattr(toolset, "active_memory_snapshot"):
         record["active_memory_snippets"] = fact_pairs(toolset.active_memory_snapshot())
     record["evidence_graph"] = state.get("evidence_graph") or []
+    if citation:
+        record["citation"] = citation
     record["steps"] = [compact_step(step) for step in steps]
     return record
 
@@ -408,7 +420,7 @@ def protocol_fields(system, settings):
     if system == "baseline":
         return {
             "retrieval_calls_per_question": 1,
-            "generation_calls_per_question": 1,
+            "generation_calls_per_question": 2 if settings["citation_step"] else 1,  # answer (+ citation)
             "documents_per_search": settings["baseline_top_k"] if fullwiki else 1,
             "documents_hydrated_for_page_reranking": settings["baseline_rerank_top_k"] if fullwiki else 1,
             "documents_in_reader_context": settings["baseline_top_k"] if fullwiki else 1,
@@ -417,6 +429,7 @@ def protocol_fields(system, settings):
             "page_reranker_model": settings["local_reranker_model"] if fullwiki else None,
             "sentence_reranker_enabled": False,
             "exact_title_promotion": False,
+            "citation_step": settings["citation_step"],
         }
     return {
         "max_hops": settings["max_tool_steps"],
@@ -431,10 +444,11 @@ def protocol_fields(system, settings):
         "max_observation_characters": settings["max_observation_chars"] if fullwiki else None,
         "duplicate_search_guard": fullwiki,
         "exact_title_current_page_override": True,
+        "citation_step": settings["citation_step"],
     }
 
 
-def print_summary(system, settings, records, usage, official):
+def format_summary(system, settings, records, usage, official):
     def pct(key):
         return sum(float(record[key]) for record in records) / len(records) * 100 if records else 0.0
 
@@ -445,18 +459,32 @@ def print_summary(system, settings, records, usage, official):
             f"  Answer EM {official['em'] * 100:.2f} | F1 {official['f1'] * 100:.2f}",
             f"  Supporting facts EM {official['sp_em'] * 100:.2f} | F1 {official['sp_f1'] * 100:.2f}",
             f"  Joint EM {official['joint_em'] * 100:.2f} | F1 {official['joint_f1'] * 100:.2f}",
+        ]
+        if any("agent_sp_em" in r for r in records):
+            def own(key):  # where the step was skipped, the system's own citations stood anyway
+                return sum(float(r.get(f"agent_{key}", r[key])) for r in records) / len(records) * 100
+            lines.append(
+                f"  Same answers with the system's own citations (no citation step):"
+                f" SP EM {own('sp_em'):.2f} | SP F1 {own('sp_f1'):.2f}"
+                f" | Joint EM {own('joint_em'):.2f} | Joint F1 {own('joint_f1'):.2f}"
+            )
+        lines += [
             "Diagnostics (not leaderboard metrics):",
+            f"  Supporting-document F1 {pct('doc_f1'):.1f}%"
+            f" | observed gold document recall {pct('observed_gold_document_recall'):.1f}%",
             f"  Observed gold SP recall {pct('observed_gold_supporting_fact_recall'):.1f}%"
-            f" | all gold SP observed {pct('all_gold_supporting_facts_observed'):.1f}%"
-            f" | HotpotQA-supplied context has all gold SP"
-            f" {pct('hotpot_supplied_context_has_all_gold_supporting_facts'):.1f}%",
+            f" | all gold SP observed {pct('all_gold_supporting_facts_observed'):.1f}%",
+            f"  HotpotQA-supplied context: gold SP recall"
+            f" {pct('hotpot_supplied_context_gold_supporting_fact_recall'):.1f}%"
+            f" | has all gold SP {pct('hotpot_supplied_context_has_all_gold_supporting_facts'):.1f}%",
         ]
 
     def show(value, digits=2):
         return "n/a" if value is None else f"{value:,.{digits}f}"
 
     lines += [
-        f"Questions: {len(records)} | failed: {sum(bool(r.get('failed')) for r in records)}",
+        f"Questions: {len(records)} | failed: {sum(bool(r.get('failed')) for r in records)}"
+        f" | mean steps {sum(r['step_count'] for r in records) / max(len(records), 1):.2f}",
         f"Cost per question: {show(usage['llm_calls_per_question'])} LLM calls"
         f" | {show(usage['prompt_tokens_per_question'], 0)} prompt + "
         f"{show(usage['completion_tokens_per_question'], 0)} completion tokens"
@@ -467,7 +495,7 @@ def print_summary(system, settings, records, usage, official):
         f" {usage['session_seconds']:.0f}s this session) | mean latency"
         f" {usage['mean_latency_seconds']:.2f}s",
     ]
-    print("\n".join(lines))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- run
@@ -499,6 +527,11 @@ def run(system, settings, output_dir, num_samples=None, resume=False, overwrite=
         f"samples {num_samples or 'all'} | concurrency {settings['concurrency']} | output {output_dir} ==="
     )
     logger.info("Settings: %s", json.dumps(settings, sort_keys=True))
+    if settings["retrieval_mode"] == "live":
+        note = ("NOTE: live Wikipedia sentence IDs differ from HotpotQA's, so supporting-fact "
+                "scores in live mode are qualitative, not benchmark-comparable.")
+        print(note)
+        logger.info(note)
     samples = load_hotpot_dataset(
         num_samples=num_samples,
         source=settings["dataset_source"],
@@ -604,7 +637,9 @@ def run(system, settings, output_dir, num_samples=None, resume=False, overwrite=
         })
     manifest_path = write_run_manifest(output_dir, manifest)
 
-    print_summary(system, settings, results, usage, official)
+    summary = format_summary(system, settings, results, usage, official)
+    print(summary)
+    logger.info(summary)
     if labeled:
         print_segmented_report(segmented, model_name=f"{RUN_LABELS[system]} ({settings['model_name']})")
         generate_eval_plots_and_report(results, output_dir=output_dir, run_label=RUN_LABELS[system])

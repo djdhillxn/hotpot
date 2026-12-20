@@ -1,25 +1,19 @@
+# Agent, evaluation, tests, web UI and plots: everything except FullWiki retrieval.
+# environment.yml installs this on any machine, including a laptop.
 langgraph>=0.2.0
 langchain-core>=0.3.0
-langchain-community>=0.3.0
 langchain-openai>=0.2.0
-pydantic>=2.0
 httpx>=0.27.0
 requests>=2.31.0
-wikipedia-api>=0.6.0
-streamlit>=1.35.0
-networkx>=3.0
-pyvis>=0.3.2
 python-dotenv>=1.0.0
 pyyaml>=6.0
-pytest>=8.0.0
+ujson>=5.0.0
+numpy>=1.26
+tqdm>=4.66
 datasets>=2.18.0
 matplotlib>=3.8.0
 seaborn>=0.13.0
-vllm>=0.6.0
-ujson>=5.0.0
-# FullWiki retrieval (Python 3.11 compatible Pyserini line)
-pyserini==1.6.0
-sentence-transformers>=3.0.0,<6.0
-faiss-cpu>=1.8.0,<2.0
-numpy>=1.26
-tqdm>=4.66
+streamlit>=1.35.0
+networkx>=3.0
+pyvis>=0.3.2
+pytest>=8.0.0

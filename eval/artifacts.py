@@ -131,39 +131,45 @@ def _shown_facts(retrieval):
     ]
 
 
+# Telemetry that compact_retrieval() replaces with a compact projection or drops.
+_HEAVY_TELEMETRY = {
+    "hits", "sentences", "retrieved_hits", "local_reranked_hits",  # -> "shown", "ranked"
+    "new_evidence_snippets", "evicted_evidence_snippets",  # -> "memory_added", "memory_evicted"
+    "active_memory_snippets",  # per-step snapshot; the record keeps the final one
+    "local_reranker",  # run-wide counters, also in run_manifest.json
+}
+
+
 def compact_retrieval(retrieval):
     """Summarize one tool call's telemetry for the saved trajectory.
 
-    Keeps the reranked page list as [doc_id, title, first-stage rank, reranker score],
-    the (title, sent_id) pairs the model was shown, memory changes and cost. Sentence
-    texts are dropped: the corpus restores any of them from (title, sent_id), and the
-    step's observation already holds exactly what the model read.
+    Every other field is kept as logged: status, query, the current page and why it
+    was chosen, exact-title flags, evidence and reranker-pair counts, the latency
+    breakdown and any graph-expansion log. Sentence texts are dropped: "shown" lists
+    the (title, sent_id) pairs the model was shown, the corpus restores any text, and
+    the step's observation holds exactly what the model read. "ranked" lists the
+    reranked pages as [doc_id, title, first-stage rank, BM25 rank, dense rank,
+    reranker score].
     """
     def score(value):
         return None if value is None else round(float(value), 4)
 
+    compact = {key: value for key, value in retrieval.items() if key not in _HEAVY_TELEMETRY}
     ranked = retrieval.get("local_reranked_hits") or retrieval.get("retrieved_hits") or []
-    compact = {
-        "action": retrieval.get("action"),
-        "query": retrieval.get("query"),
-        "status": retrieval.get("status"),
-        "page": retrieval.get("current_page") or retrieval.get("title"),
-        "ranked": [
-            [hit.get("doc_id"), hit.get("title"), hit.get("retrieval_rank", hit.get("rank")),
-             score(hit.get("local_rerank_score"))]
-            for hit in ranked
-        ],
-        "shown": _shown_facts(retrieval),
-        "reranker_pairs": int(retrieval.get("local_page_pair_count") or 0)
-        + int(retrieval.get("local_sentence_pair_count") or 0),
-        "latency_ms": (retrieval.get("latency_ms") or {}).get("total"),
-    }
-    if retrieval.get("current_page_selection_reason"):
-        compact["selection"] = retrieval["current_page_selection_reason"]
-    if retrieval.get("new_evidence_snippets"):
-        compact["memory_added"] = fact_pairs(retrieval["new_evidence_snippets"])
-    if retrieval.get("evicted_evidence_snippets"):
-        compact["memory_evicted"] = fact_pairs(retrieval["evicted_evidence_snippets"])
+    compact["ranked"] = [
+        [hit.get("doc_id"), hit.get("title"), hit.get("retrieval_rank", hit.get("rank")),
+         hit.get("bm25_rank"), hit.get("dense_rank"), score(hit.get("local_rerank_score"))]
+        for hit in ranked
+    ]
+    compact["shown"] = _shown_facts(retrieval)
+    compact["reranker_pairs"] = (
+        int(retrieval.get("local_page_pair_count") or 0)
+        + int(retrieval.get("local_sentence_pair_count") or 0)
+    )
+    for source, target in (("new_evidence_snippets", "memory_added"),
+                           ("evicted_evidence_snippets", "memory_evicted")):
+        if retrieval.get(source):
+            compact[target] = fact_pairs(retrieval[source])
     return compact
 
 

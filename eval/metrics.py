@@ -86,11 +86,6 @@ def supporting_document_score(visited_pages, gold_titles):
     return precision, recall, f1
 
 
-def supporting_facts_overlap(visited_pages, gold_titles):
-    """Backward-compatible alias for the old page-level diagnostic."""
-    return supporting_document_score(visited_pages, gold_titles)
-
-
 def _valid_supporting_fact_tuples(facts):
     normalized = []
     for fact in facts or []:

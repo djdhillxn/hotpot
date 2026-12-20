@@ -6,7 +6,7 @@ No LLM fine-tuning or post-training is used.
 
 ## Final Result
 
-Evaluated on all **7,405 HotpotQA FullWiki dev questions**:
+Evaluated on all **7,405 HotpotQA FullWiki dev questions** (v1, August 2026; these runs predate the [citation step](#citation-step-both-systems), so each system's supporting facts are the ones it cited while answering):
 
 | Metric | Reranked RAG | ReAct | Gain |
 | :--- | ---: | ---: | ---: |
@@ -84,8 +84,10 @@ flowchart LR
     Tools -->|"next search"| BM25
     Tools -->|"lookup current page"| Current
 
-    OneShot --> Output["Answer + supporting facts"]
-    Reason -->|"finish[...] or hop-budget synthesis"| Output
+    Cite["Citation step<br/>one Qwen call picks the supporting<br/>sentences from all pages shown"]
+    OneShot -->|"answer"| Cite
+    Reason -->|"finish[...] or hop-budget synthesis"| Cite
+    Cite --> Output["Answer + supporting facts"]
     Output --> Eval["HotpotQA answer / support / joint EM & F1"]
 ```
 
@@ -131,6 +133,23 @@ Important invariants:
 - Sentence scores select evidence snippets but do not feed back into page ranking.
 - All original HotpotQA sentence IDs are preserved.
 - Maximum tool budget is 7 actions; a final synthesis call prevents empty termination at the budget.
+
+### Citation step (both systems)
+
+Once a system has answered, one more Qwen call picks the supporting facts (`agent/citation.py`). It sees the question, the answer, and the full intro of every page the system was shown, as numbered sentences grouped by page. It replies with sentence numbers as JSON, which code maps back to `[title, sentence_id]`. The prompt asks for exactly two pages, one sentence each unless a fact spans two, and gives one bridge and one comparison example. If the reply holds no usable number, the system's own citations stand.
+
+Why: every HotpotQA question has exactly two gold pages, yet in v1 both systems cited a single page for about two thirds of questions. ReAct reached 14.9 supporting-fact EM even though all gold sentences had been shown to it for 63.7% of questions. Choosing evidence after the answer is known, with the answer as input, follows Quark (Groeneveld et al., EMNLP 2020); the original HotpotQA baseline also predicts supporting facts with a separate layer.
+
+`citation_step: true` in `config/fullwiki.yaml` turns it on for both systems; `compare_results.py` refuses to pair a run that has it with one that does not. Each run also scores the same answers with the system's own citations, so every run reports the step's effect on supporting-fact and joint scores.
+
+**Measuring it on the v1 runs.** The v1 trajectories logged the full intro of every page each search retrieved, so the step can be measured on the frozen v1 answers without the FullWiki indexes; only a vLLM server is needed (set in `.env`):
+
+```bash
+python eval/recite_v1.py --run eval_results/react --output-dir eval_results/react_recited
+python eval/recite_v1.py --run eval_results/baseline --output-dir eval_results/baseline_recited
+```
+
+Each command makes one citation call per answered question. It prints the official evaluator's scores for the v1 predictions and for the re-cited ones, on the same questions. `eval_results/` is not in git, so run it where the v1 run directories are, for example on a laptop pointed at a remote vLLM server; it streams the files in under 1 GB of memory.
 
 ---
 
@@ -178,6 +197,8 @@ The project also records clearly labeled diagnostics that are **not** official l
 - observed gold supporting-fact recall;
 - percentage of questions for which all gold supporting facts were exposed to the model.
 
+"Observed" means shown to the model at any point, including the full page intros the citation step reads.
+
 ### Final post-processing command
 
 After `eval_results/baseline/` and `eval_results/react/` contain their final `results.json` and `run_manifest.json` files:
@@ -190,7 +211,7 @@ python eval/compare_results.py \
   --publish-dir docs/results
 ```
 
-The script first performs strict comparability checks. It refuses to generate a report if the two runs disagree on question IDs, question/gold content, dataset, model, concurrency, corpus hash, BM25/dense corpus size, hybrid retrieval parameters, or page-reranker configuration.
+The script first performs strict comparability checks. It refuses to generate a report if the two runs disagree on question IDs, question/gold content, dataset, model, concurrency, corpus hash, BM25/dense corpus size, hybrid retrieval parameters, page-reranker configuration, or use of the citation step.
 
 It then generates:
 
@@ -225,25 +246,47 @@ The final Markdown report includes the experimental-validity table, official met
 
 ---
 
+## Setup
+
+### Any machine: development, tests and offline runs
+
+```bash
+git clone https://github.com/djdhillxn/hotpot.git
+cd hotpot
+conda env create -f environment.yml
+conda activate hotpot
+cp .env.example .env   # then set OPENAI_API_BASE to your vLLM server
+PYTHONPATH=. pytest tests/
+```
+
+`environment.yml` creates the `hotpot` environment (Python 3.11 from conda-forge plus `requirements.txt`): the agent, baseline, evaluation harness, tests, web UI and plots. It works on macOS and Linux and needs no GPU. To try a system without indexes, point `.env` at any OpenAI-compatible server and run the built-in sample questions:
+
+```bash
+python eval/run_eval.py --system react --mode offline --source sample
+```
+
+To update an existing environment after `requirements.txt` changes: `conda env update -f environment.yml --prune`.
+
+### GPU server: FullWiki retrieval and vLLM
+
+FullWiki runs need the retrieval stack (Pyserini with Java 21, sentence-transformers with PyTorch, FAISS), the indexes (tens of GB) and a vLLM server. On the GPU machine, add them to the same environment:
+
+```bash
+conda env create -f environment.yml
+conda activate hotpot
+conda install -c conda-forge openjdk=21 libstdcxx-ng sysroot_linux-64
+pip install -r requirements-fullwiki.txt
+pip install "vllm>=0.6.0"
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
+```
+
 ## End-to-End Reproduction on GCE L4
 
 Target used for the final experiment: NVIDIA L4 (24 GB), 32 GB system RAM, Ubuntu 22.04.
 
 ### 1. Environment
 
-```bash
-conda env create -f environment.yml
-conda activate hotpot
-export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
-```
-
-For an existing environment:
-
-```bash
-conda env update -f environment.yml --prune
-conda activate hotpot
-export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
-```
+Set up the GPU server as described under [Setup](#gpu-server-fullwiki-retrieval-and-vllm).
 
 ### 2. Build the FullWiki index
 
@@ -302,7 +345,7 @@ python eval/run_eval.py --system react --config config/fullwiki.yaml
 
 `config/fullwiki.yaml` holds every experiment setting (model, dataset, concurrency, retrieval and agent knobs); `.env` holds only machine-specific values such as the vLLM address and index paths (see `.env.example`). Override a setting for one run with `--set key=value`, for example `--set react_top_k=10`; unknown keys are rejected and the resolved settings are recorded in `run_manifest.json`.
 
-Each finished question is appended to `eval_results/<system>/trajectories.jsonl`. If a run is interrupted, rerun the same command with `--resume`; it skips saved questions and refuses to continue if any setting changed. Each run also reports cost per question (LLM calls, prompt and completion tokens, tool calls, reranker pairs) and throughput at the configured concurrency.
+Each finished question is appended to `eval_results/<system>/trajectories.jsonl`. If a run is interrupted, rerun the same command with `--resume`; it skips saved questions and refuses to continue if any setting changed. Each run also reports cost per question (LLM calls, prompt and completion tokens, tool calls, reranker pairs; the citation step is one more LLM call) and throughput at the configured concurrency. With the citation step on, the summary adds a line scoring the same answers with the system's own citations.
 
 ### 8. Final comparison and publication artifacts
 
@@ -343,6 +386,7 @@ The test split has no answers, so this run writes `official_predictions.json`, t
 - Query-local page reranking instead of cross-query score accumulation.
 - Current-page navigation strictly separated from persistent evidence memory.
 - Sentence-level evidence memory with original HotpotQA sentence IDs.
+- The same answer-conditioned citation step for both systems, scored next to each system's own citations.
 - Shared cross-worker cross-encoder batching for efficient GPU inference.
 - Run manifests containing exact corpus/index/model/configuration metadata.
 - Every run scored by the unmodified official evaluator, failing on any disagreement with the project metrics.
@@ -357,6 +401,7 @@ The test split has no answers, so this run writes `official_predictions.json`, t
 hotpot/
 ├── agent/
 │   ├── baseline_rag.py
+│   ├── citation.py             # citation step shared by both systems
 │   ├── engine.py
 │   ├── parser.py
 │   ├── prompt.py
@@ -374,6 +419,7 @@ hotpot/
 │   ├── metrics.py
 │   ├── hotpot_evaluate_v1.py   # official evaluator, unmodified
 │   ├── plot_results.py
+│   ├── recite_v1.py            # measure the citation step on frozen v1 runs
 │   └── run_eval.py             # both systems: --system react|baseline
 ├── docs/
 │   └── architecture.mmd
@@ -382,8 +428,9 @@ hotpot/
 ├── config/
 │   └── fullwiki.yaml
 ├── config.py
-├── environment.yml
-├── requirements.txt
+├── environment.yml             # the hotpot conda environment (any machine)
+├── requirements.txt            # agent, evaluation, tests, web UI, plots
+├── requirements-fullwiki.txt   # FullWiki retrieval stack (GPU server)
 └── README.md
 ```
 

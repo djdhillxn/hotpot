@@ -289,9 +289,15 @@ def validate_protocol_contracts(baseline_manifest, react_manifest):
         int(baseline_manifest.get("retrieval_calls_per_question") or 0) == 1,
         "baseline must use exactly one retrieval call per question",
     )
+    citation_step = bool(baseline_manifest.get("citation_step"))  # absent in runs before the step existed
     require(
-        int(baseline_manifest.get("generation_calls_per_question") or 0) == 1,
-        "baseline must use exactly one generation call per question",
+        citation_step == bool(react_manifest.get("citation_step")),
+        "baseline and ReAct must both use the citation step, or neither",
+    )
+    require(
+        int(baseline_manifest.get("generation_calls_per_question") or 0) == 1 + citation_step,
+        "baseline must use one answer generation call per question, plus one citation call"
+        " when the citation step is on",
     )
     require(
         baseline_manifest.get("page_reranker_enabled") is True,
@@ -336,9 +342,10 @@ def validate_protocol_contracts(baseline_manifest, react_manifest):
         )
 
     return {
+        "citation_step": citation_step,
         "baseline": {
             "retrieval_calls_per_question": 1,
-            "generation_calls_per_question": 1,
+            "generation_calls_per_question": 1 + citation_step,
             "documents_hydrated_for_page_reranking": baseline_hydrated,
             "documents_in_reader_context": baseline_reader,
             "page_reranker_enabled": True,
@@ -923,7 +930,10 @@ def write_report(
             "page reranker model",
         ]:
             f.write(f"| {label} | `{validation['shared_settings'][label]}` |\n")
-        f.write("\n**Intended experimental difference:** the baseline performs one retrieval and one generation over the top seven reranked pages; ReAct performs adaptive `search` / `lookup` actions with query-local page reranking, sentence-level evidence selection, and bounded persistent snippet memory.\n\n")
+        f.write("\n**Intended experimental difference:** the baseline performs one retrieval and one generation over the top seven reranked pages; ReAct performs adaptive `search` / `lookup` actions with query-local page reranking, sentence-level evidence selection, and bounded persistent snippet memory.")
+        if validation["protocol_contracts"].get("citation_step"):
+            f.write(" Both systems then make the same extra model call that picks the supporting sentences from the full intros of the pages they were shown.")
+        f.write("\n\n")
 
         f.write("## 2. Headline Official Metrics\n\n")
         f.write("| Metric | Reranked RAG | ReAct | Gain |\n| :--- | ---: | ---: | ---: |\n")

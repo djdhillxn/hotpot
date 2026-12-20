@@ -8,7 +8,7 @@ from tqdm import tqdm
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from config import FULLWIKI_INDEX_DIR
+from config import DENSE_QUERY_DEVICE, FULLWIKI_INDEX_DIR, FULLWIKI_RRF_K, FULLWIKI_SEARCH_CANDIDATES
 from eval.dataset import load_hotpot_dataset
 from eval.metrics import normalize_answer
 from retrieval.fullwiki_retriever import FullWikiSearchBackend
@@ -38,6 +38,9 @@ def main():
     parser.add_argument("--modes", nargs="+", choices=["bm25", "dense", "hybrid"], default=["bm25", "dense", "hybrid"])
     parser.add_argument("--ks", nargs="+", type=int, default=[1, 5, 10, 20])
     parser.add_argument("--nprobe", type=int, default=None, help="Dense IVF probes (default: the nprobe stored in the index manifest)")
+    parser.add_argument("--candidate-k", type=int, default=FULLWIKI_SEARCH_CANDIDATES, help="Candidates per retriever fused by RRF")
+    parser.add_argument("--rrf-k", type=int, default=FULLWIKI_RRF_K, help="Reciprocal Rank Fusion smoothing constant")
+    parser.add_argument("--dense-query-device", default=DENSE_QUERY_DEVICE, help="Device for query embeddings (cpu or cuda)")
     parser.add_argument("--output", default="eval_results/retrieval/retrieval_results.json")
     args = parser.parse_args()
 
@@ -49,6 +52,9 @@ def main():
         manifest_path=os.path.join(args.index_dir, "manifest.json"),
         mode="hybrid" if any(mode in {"dense", "hybrid"} for mode in args.modes) else "bm25",
         dense_nprobe=args.nprobe,
+        candidate_k=args.candidate_k,
+        rrf_k=args.rrf_k,
+        dense_query_device=args.dense_query_device,
     )
 
     totals = {mode: {k: 0.0 for k in args.ks} for mode in args.modes}

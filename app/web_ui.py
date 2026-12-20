@@ -126,11 +126,11 @@ with tab1:
 
                 if engine_mode == "ReAct Multi-Hop Agent":
                     final_state = run_react_agent(
-                        question=user_question, llm=llm, toolset=toolset, max_hops=max_hops
+                        question=user_question, llm=llm, toolset=toolset, max_hops=max_hops, cite=True
                     )
                 else:
                     final_state = run_single_pass_rag(
-                        question=user_question, llm=llm, toolset=toolset
+                        question=user_question, llm=llm, toolset=toolset, cite=True
                     )
 
                 st.success(f"{engine_mode} Execution Complete.")
@@ -203,14 +203,16 @@ with tab2:
                 for idx, s in enumerate(samples):
                     toolset = LocalHotpotRetriever(context_paragraphs=s.get("context", []))
                     if eval_engine == "ReAct Multi-Hop Agent":
-                        state = run_react_agent(question=s["question"], llm=llm, toolset=toolset)
+                        state = run_react_agent(question=s["question"], llm=llm, toolset=toolset, cite=True)
                     else:
-                        state = run_single_pass_rag(question=s["question"], llm=llm, toolset=toolset)
+                        state = run_single_pass_rag(question=s["question"], llm=llm, toolset=toolset, cite=True)
 
                     pred = state.get("final_answer") or ""
                     eval_m = evaluate_prediction(
                         prediction=pred,
                         ground_truth=s["answer"],
+                        predicted_supporting_facts=state.get("predicted_supporting_facts") or [],
+                        gold_supporting_facts=s.get("supporting_facts") or [],
                         visited_pages=state.get("visited_pages", []),
                         gold_titles=[f[0] for f in s.get("supporting_facts", [])],
                         step_count=state.get("step_count", 0),

@@ -62,6 +62,19 @@ def reciprocal_rank_fusion(sparse_hits, dense_hits, rrf_k=60):
     return output
 
 
+def _page_sentences(documents, backend, title):
+    """A page's full intro: from documents a session already fetched, else looked up by title.
+
+    The fetched copy comes first because get_doc_by_title cleans up model-written queries
+    (it strips quotes), which can miss real titles such as '"Weird Al" Yankovic'.
+    """
+    for document in documents:
+        if document.get("title") == title:
+            return list(document.get("sentences") or [])
+    doc = backend.get_doc_by_title(title)
+    return list(doc.get("sentences") or []) if doc else None
+
+
 class FullWikiSearchBackend:
     """Shared read-only global retrieval backend.
 
@@ -83,10 +96,6 @@ class FullWikiSearchBackend:
         local_reranker_device="cpu",
         local_reranker_max_length=512,
         local_reranker_batch_size=16,
-        evidence_reranker_model=None,
-        evidence_reranker_device=None,
-        evidence_reranker_max_length=None,
-        evidence_reranker_batch_size=None,
     ):
         if mode not in {"bm25", "dense", "hybrid"}:
             raise ValueError("mode must be one of: bm25, dense, hybrid")
@@ -137,18 +146,7 @@ class FullWikiSearchBackend:
         if self.mode in {"dense", "hybrid"}:
             self._load_dense_backend()
 
-        # Query-local reranker. Legacy evidence_reranker_* keyword arguments remain
-        # accepted so older scripts do not fail, but the reranker is no longer a
-        # global evidence-memory governor.
-        if local_reranker_model is None:
-            local_reranker_model = evidence_reranker_model
-        if evidence_reranker_device is not None and local_reranker_device == "cpu":
-            local_reranker_device = evidence_reranker_device
-        if evidence_reranker_max_length is not None and local_reranker_max_length == 512:
-            local_reranker_max_length = evidence_reranker_max_length
-        if evidence_reranker_batch_size is not None and local_reranker_batch_size == 16:
-            local_reranker_batch_size = evidence_reranker_batch_size
-
+        # Query-local cross-encoder, shared by both systems' sessions.
         self.local_reranker = None
         if local_reranker_model:
             self.local_reranker = CrossEncoderReranker(
@@ -157,8 +155,6 @@ class FullWikiSearchBackend:
                 max_length=local_reranker_max_length,
                 batch_size=local_reranker_batch_size,
             )
-        # Compatibility alias only; new retrieval code uses local_reranker.
-        self.evidence_reranker = self.local_reranker
 
         self.db_path = os.path.join(os.path.dirname(self.manifest_path), "hyperlink_graph.db")
         alt_db_path = os.path.join("data", "fullwiki", "hyperlink_graph.db")
@@ -644,7 +640,6 @@ class FullWikiSearchBackend:
         max_evidence_snippets=12,
         max_evidence_chars=6000,
         max_observation_chars=6000,
-        max_evidence_documents=None,
         duplicate_search_guard=False,
         question=None,
         use_graph_expansion=False,
@@ -655,10 +650,6 @@ class FullWikiSearchBackend:
         graph_weight_title_overlap=1.0,
         graph_weight_outdegree_penalty=0.3,
     ):
-        # max_evidence_documents is a legacy compatibility alias. In the new
-        # architecture the bounded recurrent state is sentence snippets, not docs.
-        if max_evidence_documents is not None:
-            max_evidence_snippets = int(max_evidence_documents)
         return FullWikiRetriever(
             self,
             search_top_k=search_top_k,
@@ -741,10 +732,15 @@ class FullWikiRerankedBaselineRetriever:
         self.current_document = None
         self.last_result = None
         self.visited_pages = []
+        self.shown_pages = []
 
     @property
     def current_page_title(self):
         return self.current_title
+
+    def page_sentences(self, title):
+        """A page's full intro, indexed by HotpotQA sent_id (None if unknown)."""
+        return _page_sentences(self.shown_pages, self.backend, title)
 
     @staticmethod
     def _logged_hit(hit):
@@ -846,6 +842,7 @@ class FullWikiRerankedBaselineRetriever:
         ]
         self.current_document = dict(selected_pages[0]) if selected_pages else None
         self.current_title = selected_pages[0].get("title") if selected_pages else None
+        self.shown_pages = selected_pages
 
         local_reranked_hits = [
             {
@@ -912,7 +909,6 @@ class FullWikiRetriever:
         max_evidence_snippets=12,
         max_evidence_chars=6000,
         max_observation_chars=6000,
-        max_evidence_documents=None,
         duplicate_search_guard=False,
         question=None,
         use_graph_expansion=False,
@@ -926,8 +922,6 @@ class FullWikiRetriever:
         self.backend = backend
         self.search_top_k = int(search_top_k)
         requested_local_rerank_pages = int(local_rerank_page_count)
-        if max_evidence_documents is not None:
-            max_evidence_snippets = int(max_evidence_documents)
         self.max_evidence_snippets = int(max_evidence_snippets)
         self.max_evidence_chars = int(max_evidence_chars)
         self.max_observation_chars = int(max_observation_chars)
@@ -957,8 +951,6 @@ class FullWikiRetriever:
             raise ValueError("max_observation_chars must be >= 1")
 
         reranker = getattr(self.backend, "local_reranker", None)
-        if reranker is None:
-            reranker = getattr(self.backend, "evidence_reranker", None)
         self.use_local_reranking = (
             reranker is not None
             and bool(self.question)
@@ -983,8 +975,8 @@ class FullWikiRetriever:
         self._active_memory_context = ""
         self._active_memory_hits = []
 
-        # Compatibility-only doc views derived from active snippets. They are not
-        # a memory policy and never control current-page selection or lookup.
+        # Documents behind the active snippets, in memory order: graph expansion's focus
+        # pages and a telemetry count. They never control current-page selection or lookup.
         self._evidence_doc_ids = []
         self._evidence_doc_id_set = set()
 
@@ -996,6 +988,12 @@ class FullWikiRetriever:
     @property
     def current_page_title(self):
         return self.current_title
+
+    def page_sentences(self, title):
+        """A page's full intro, indexed by HotpotQA sent_id (None if unknown)."""
+        return _page_sentences(
+            (entry["document"] for entry in self._evidence_archive.values()), self.backend, title
+        )
 
     @property
     def evidence_archive_count(self):
@@ -1581,8 +1579,6 @@ class FullWikiRetriever:
         ]
 
         reranker = getattr(self.backend, "local_reranker", None)
-        if reranker is None:
-            reranker = getattr(self.backend, "evidence_reranker", None)
         reranker_desc = reranker.describe() if reranker is not None and hasattr(reranker, "describe") else None
 
         self.last_result = {

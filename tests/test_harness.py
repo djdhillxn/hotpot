@@ -5,6 +5,7 @@ import json
 import pytest
 
 import eval.run_eval as harness
+from agent.citation import CITATION_PROMPT
 from eval.artifacts import compact_step, usage_from_steps
 
 
@@ -15,9 +16,14 @@ class _Reply:
 
 
 class StubLLM:
-    """Answers the Scott Derrickson sample correctly and everything else with 'unknown'."""
+    """Answers the Scott Derrickson sample correctly and everything else with 'unknown'.
+
+    In the citation step it picks the first two numbered sentences.
+    """
 
     def invoke(self, prompt):
+        if isinstance(prompt, list) and prompt[0] == ("system", CITATION_PROMPT):
+            return _Reply('{"sentences": [1, 2]}')
         if "Scott Derrickson" in str(prompt):
             return _Reply('{"answer": "no", "supporting_facts": [["Scott Derrickson", 0]]}')
         return _Reply('{"answer": "unknown", "supporting_facts": []}')
@@ -86,9 +92,30 @@ def test_run_writes_artifacts_that_agree_with_official_evaluator(tmp_path, offli
     assert manifest["runner"] == "single_pass_rag"
     assert manifest["official_evaluator_agrees"] is True
     assert manifest["official_evaluator"]["em"] == pytest.approx(0.25)
-    assert manifest["usage"]["llm_calls_per_question"] == 1.0
-    assert manifest["usage"]["prompt_tokens_per_question"] == 100.0
     assert manifest["settings"]["retrieval_mode"] == "offline"
+
+    # The citation step (on by default) is one more model call per question that saw a page.
+    # Offline search finds no page for the Avatar/Titanic question, so 3 of 4 get the call.
+    # The baseline loads one page here, so citing its sentences 0 and 1 hits one of two gold facts.
+    assert manifest["generation_calls_per_question"] == 2
+    assert manifest["usage"]["llm_calls_per_question"] == 1.75
+    assert manifest["usage"]["prompt_tokens_per_question"] == 175.0
+    by_id = {record["id"]: record for record in records}  # the JSONL is in completion order
+    assert by_id["sample_4"]["visited_pages"] == [] and "citation" not in by_id["sample_4"]
+    first = by_id["sample_1"]
+    assert first["agent_supporting_facts"] == [["Scott Derrickson", 0]]
+    assert first["predicted_supporting_facts"] == [["Scott Derrickson", 0], ["Scott Derrickson", 1]]
+    assert first["sp_f1"] == pytest.approx(0.5) and first["agent_sp_f1"] == pytest.approx(2 / 3)
+    assert first["citation"]["raw_model_output"] == '{"sentences": [1, 2]}'
+    assert "citation" not in results[0] and "agent_sp_f1" in results[0]
+    assert "system's own citations" in (out / "run.log").read_text()
+
+    plain = harness.run("baseline", dict(offline_settings, citation_step=False), str(tmp_path / "plain"))
+    assert plain["usage"]["llm_calls_per_question"] == 1.0
+    assert plain["generation_calls_per_question"] == 1
+    plain_first = next(r for r in _read_jsonl(tmp_path / "plain" / "trajectories.jsonl") if r["id"] == "sample_1")
+    assert plain_first["predicted_supporting_facts"] == [["Scott Derrickson", 0]]
+    assert not {"citation", "agent_supporting_facts", "agent_sp_f1"} & plain_first.keys()
 
 
 def test_resume_skips_saved_questions_and_survives_a_torn_line(tmp_path, offline_settings):
@@ -166,9 +193,11 @@ def test_compact_step_keeps_ranking_and_shown_ids_but_no_texts():
             "status": "loaded",
             "current_page": "Scott Derrickson",
             "current_page_selection_reason": "exact_title",
+            "exact_title_injected": True,
+            "graph_expansion_info": [{"source_title": "Sinister (film)", "target_title": "Scott Derrickson"}],
             "local_reranked_hits": [
                 {"doc_id": "1", "title": "Scott Derrickson", "retrieval_rank": 1,
-                 "local_rerank_score": 0.987654, "bm25_rank": 1},
+                 "local_rerank_score": 0.987654, "bm25_rank": 1, "dense_rank": 4},
                 {"doc_id": "2", "title": "Sinister (film)", "retrieval_rank": 3,
                  "local_rerank_score": 0.5},
             ],
@@ -185,12 +214,19 @@ def test_compact_step_keeps_ranking_and_shown_ids_but_no_texts():
     }
     compact = compact_step(step)["retrieval"]
 
-    assert compact["ranked"] == [["1", "Scott Derrickson", 1, 0.9877], ["2", "Sinister (film)", 3, 0.5]]
+    assert compact["ranked"] == [
+        ["1", "Scott Derrickson", 1, 1, 4, 0.9877],
+        ["2", "Sinister (film)", 3, None, None, 0.5],
+    ]
     assert compact["shown"] == [["Scott Derrickson", 0], ["Scott Derrickson", 2]]
     assert compact["memory_added"] == [["Scott Derrickson", 0]]
     assert compact["reranker_pairs"] == 27
-    assert compact["selection"] == "exact_title"
-    assert compact["latency_ms"] == 131.4
+    # Small fields pass through unchanged, including the full latency breakdown.
+    assert compact["current_page_selection_reason"] == "exact_title"
+    assert compact["exact_title_injected"] is True
+    assert compact["latency_ms"] == {"total": 131.4, "bm25": 100.0}
+    assert compact["graph_expansion_info"][0]["target_title"] == "Scott Derrickson"
+    assert not {"hits", "retrieved_hits", "active_memory_snippets", "local_reranker"} & set(compact)
     assert '"text"' not in json.dumps(compact)
     assert compact_step(step)["observation"] == "Observation: ..."
 

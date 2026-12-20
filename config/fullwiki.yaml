@@ -24,6 +24,11 @@ rrf_k: 60
 dense_query_device: "cpu"
 dense_nprobe: 32
 
+# Both systems: after answering, one more model call picks the supporting facts from
+# the full intros of every page shown (agent/citation.py). false keeps each system's
+# own citations; runs with the step also report those, scored, as an ablation.
+citation_step: true
+
 # Cross-encoder reranker shared by both systems
 local_reranker_model: "BAAI/bge-reranker-base"
 local_reranker_device: "cuda"

@@ -1,0 +1,5 @@
+# FullWiki retrieval stack, for the machine that builds and searches the indexes
+# (the GPU server). Install into the hotpot environment after Java 21; see README.md.
+pyserini==1.6.0  # Python 3.11 compatible line; needs Java 21
+sentence-transformers>=3.0.0,<6.0  # dense encoder and cross-encoder reranker; brings PyTorch
+faiss-cpu>=1.8.0,<2.0

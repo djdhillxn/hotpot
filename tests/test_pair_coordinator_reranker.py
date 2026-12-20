@@ -1,14 +1,25 @@
+import contextlib
+import importlib.util
+import sys
+import types
 import unittest
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from collections import OrderedDict
 
 from retrieval.reranker import CrossEncoderReranker
 
+# The model is mocked, so torch only supplies inference_mode(); stand in for it on
+# machines without the FullWiki stack installed.
+_TORCH_STUB = {} if importlib.util.find_spec("torch") else {
+    "torch": types.SimpleNamespace(inference_mode=contextlib.nullcontext)
+}
+
 
 class TestPairCoordinatorReranker(unittest.TestCase):
 
+    @patch.dict(sys.modules, _TORCH_STUB)
     def test_pair_coordinator_and_telemetry(self):
         reranker = CrossEncoderReranker.__new__(CrossEncoderReranker)
         reranker.model_name = "test-model"
