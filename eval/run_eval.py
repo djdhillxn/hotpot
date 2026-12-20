@@ -52,7 +52,7 @@ SYSTEMS = ("react", "baseline")
 RUNNER_NAMES = {"react": "react", "baseline": "single_pass_rag"}  # checked by compare_results.py
 RUN_LABELS = {"react": "ReAct Agent", "baseline": "Reranked Single-Pass RAG Baseline"}
 RECORDS_FILE = "trajectories.jsonl"
-TRACE_FIELDS = ("steps", "evidence_graph", "active_memory_snippets", "citation")  # kept out of results.json
+TRACE_FIELDS = ("steps", "evidence_graph", "active_memory_snippets", "citation", "answer_check")  # kept out of results.json
 RESUMABLE_CHANGES = {"concurrency", "api_base", "index_dir"}  # may differ between sessions of one run
 AGENT_CITATION_METRICS = ("sp_em", "sp_f1", "joint_em", "joint_f1")
 
@@ -68,7 +68,8 @@ DEFAULTS = {
     "candidate_k": config.FULLWIKI_SEARCH_CANDIDATES,
     "rrf_k": config.FULLWIKI_RRF_K,
     "dense_query_device": config.DENSE_QUERY_DEVICE,
-    "dense_nprobe": None,  # None: use the nprobe stored in the index manifest
+    "dense_search": "ivfpq",  # or "exact": brute force over stored embeddings (dense_embeddings.npy)
+    "dense_nprobe": None,  # None: use the nprobe stored in the index manifest (ivfpq only)
     "local_reranker_model": config.REACT_LOCAL_RERANKER_MODEL,
     "local_reranker_device": config.REACT_LOCAL_RERANKER_DEVICE,
     "local_reranker_max_length": config.REACT_LOCAL_RERANKER_MAX_LENGTH,
@@ -76,6 +77,7 @@ DEFAULTS = {
     "baseline_rerank_top_k": config.BASELINE_RERANK_TOP_K,
     "baseline_top_k": config.BASELINE_SEARCH_TOP_K,
     "citation_step": True,  # a separate model call picks the supporting facts (agent/citation.py)
+    "answer_checks": True,  # answer-type checks with a fallback reader (agent/answer_checks.py)
     "max_tool_steps": config.MAX_AGENT_HOPS,
     "react_top_k": config.REACT_SEARCH_TOP_K,
     "local_rerank_page_count": config.REACT_LOCAL_RERANK_PAGE_COUNT,
@@ -94,6 +96,7 @@ DEFAULTS = {
 CHOICES = {
     "retrieval_mode": {"offline", "fullwiki", "live"},
     "retriever": {"bm25", "dense", "hybrid"},
+    "dense_search": {"ivfpq", "exact"},
     "dataset_source": {"sample", "huggingface", "official_json"},
     "evaluation_split": {"validation", "test"},
 }
@@ -181,6 +184,7 @@ def build_backend(settings):
         candidate_k=settings["candidate_k"],
         rrf_k=settings["rrf_k"],
         dense_query_device=settings["dense_query_device"],
+        dense_search=settings["dense_search"],
         dense_nprobe=settings["dense_nprobe"],
         local_reranker_model=settings["local_reranker_model"],
         local_reranker_device=settings["local_reranker_device"],
@@ -195,13 +199,14 @@ def load_runner(system):
         from agent.baseline_rag import run_single_pass_rag
 
         return lambda question, llm, toolset, settings: run_single_pass_rag(
-            question=question, llm=llm, toolset=toolset, cite=settings["citation_step"]
+            question=question, llm=llm, toolset=toolset, cite=settings["citation_step"],
+            checks=settings["answer_checks"],
         )
     from agent.engine import run_react_agent
 
     return lambda question, llm, toolset, settings: run_react_agent(
         question=question, llm=llm, toolset=toolset, max_hops=settings["max_tool_steps"],
-        cite=settings["citation_step"],
+        cite=settings["citation_step"], checks=settings["answer_checks"],
     )
 
 
@@ -249,6 +254,8 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
     state = state or {}
     steps = state.get("steps") or []
     citation = state.get("citation")
+    check = state.get("answer_check")
+    extra_calls = [call for call in (citation, check) if call and "llm_latency_seconds" in call]
     record = {
         "id": question_id(sample, idx),
         "idx": idx,
@@ -262,7 +269,7 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
         "visited_pages": state.get("visited_pages") or [],
         "step_count": state.get("step_count", 0),
         "latency": round(latency, 3),
-        "usage": usage_from_steps(steps + ([citation] if citation else [])),
+        "usage": usage_from_steps(steps + extra_calls),
         "failed": error is not None,
         "error": None if error is None else str(error),
         "timestamp": datetime.now().isoformat(),
@@ -270,6 +277,8 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
     record["invalid_supporting_fact_count"] = len(record["invalid_supporting_facts"])
     if citation:  # the system's own citations, before the citation step replaced them
         record["agent_supporting_facts"] = state.get("agent_supporting_facts") or []
+    if check:  # the system's own answer, before the answer checks
+        record["agent_answer"] = state.get("agent_answer") or "No Answer"
 
     if labeled:
         gold_facts = sample.get("supporting_facts") or []
@@ -291,6 +300,9 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
             own = evaluate_prediction(record["pred_answer"], record["gold_answer"],
                                       record["agent_supporting_facts"], gold_facts)
             record.update({f"agent_{key}": own[key] for key in AGENT_CITATION_METRICS})
+        if check:  # the system's own answer scored too: the answer checks' free ablation
+            own = evaluate_prediction(record["agent_answer"], record["gold_answer"])
+            record.update({"agent_exact_match": own["exact_match"], "agent_f1": own["f1"]})
         record.update(observed_evidence_diagnostics(
             gold_facts, gold_titles, record["observed_supporting_facts"], record["visited_pages"]
         ))
@@ -301,6 +313,8 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
     record["evidence_graph"] = state.get("evidence_graph") or []
     if citation:
         record["citation"] = citation
+    if check:
+        record["answer_check"] = check
     record["steps"] = [compact_step(step) for step in steps]
     return record
 
@@ -420,7 +434,8 @@ def protocol_fields(system, settings):
     if system == "baseline":
         return {
             "retrieval_calls_per_question": 1,
-            "generation_calls_per_question": 2 if settings["citation_step"] else 1,  # answer (+ citation)
+            # answer (+ citation); the answer checks add a reader call only where an answer fails them
+            "generation_calls_per_question": 2 if settings["citation_step"] else 1,
             "documents_per_search": settings["baseline_top_k"] if fullwiki else 1,
             "documents_hydrated_for_page_reranking": settings["baseline_rerank_top_k"] if fullwiki else 1,
             "documents_in_reader_context": settings["baseline_top_k"] if fullwiki else 1,
@@ -430,6 +445,7 @@ def protocol_fields(system, settings):
             "sentence_reranker_enabled": False,
             "exact_title_promotion": False,
             "citation_step": settings["citation_step"],
+            "answer_checks": settings["answer_checks"],
         }
     return {
         "max_hops": settings["max_tool_steps"],
@@ -445,6 +461,7 @@ def protocol_fields(system, settings):
         "duplicate_search_guard": fullwiki,
         "exact_title_current_page_override": True,
         "citation_step": settings["citation_step"],
+        "answer_checks": settings["answer_checks"],
     }
 
 
@@ -468,6 +485,14 @@ def format_summary(system, settings, records, usage, official):
                 f" SP EM {own('sp_em'):.2f} | SP F1 {own('sp_f1'):.2f}"
                 f" | Joint EM {own('joint_em'):.2f} | Joint F1 {own('joint_f1'):.2f}"
             )
+        if any("agent_exact_match" in r for r in records):
+            def unchecked(key):  # a run without a check record (a failed run) counts as it is
+                return sum(float(r.get(f"agent_{key}", r[key])) for r in records) / len(records) * 100
+            changed = sum(r.get("agent_answer", r["pred_answer"]) != r["pred_answer"] for r in records)
+            lines.append(
+                f"  Same runs without the answer checks: Answer EM {unchecked('exact_match'):.2f}"
+                f" | F1 {unchecked('f1'):.2f} ({changed} answers changed)"
+            )
         lines += [
             "Diagnostics (not leaderboard metrics):",
             f"  Supporting-document F1 {pct('doc_f1'):.1f}%"
@@ -478,6 +503,13 @@ def format_summary(system, settings, records, usage, official):
             f" {pct('hotpot_supplied_context_gold_supporting_fact_recall'):.1f}%"
             f" | has all gold SP {pct('hotpot_supplied_context_has_all_gold_supporting_facts'):.1f}%",
         ]
+        budget = [r for r in records if system == "react" and r["step_count"] >= settings["max_tool_steps"]]
+        if budget:  # these runs end without an answer, and the fallback reader answers them
+            lines.append(
+                f"  Step budget used up: {len(budget)} runs ({len(budget) / len(records) * 100:.1f}%),"
+                f" answered by the fallback reader with Answer EM"
+                f" {sum(float(r['exact_match']) for r in budget) / len(budget) * 100:.2f}"
+            )
 
     def show(value, digits=2):
         return "n/a" if value is None else f"{value:,.{digits}f}"

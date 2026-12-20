@@ -3,7 +3,7 @@
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 from agent.baseline_rag import run_single_pass_rag
-from agent.citation import add_citation_step, format_citation_request, parse_citation_output
+from agent.citation import add_citation_step, format_citation_request, parse_citation_output, title_candidates
 from agent.engine import run_react_agent
 from tools.local_retriever import LocalHotpotRetriever
 
@@ -103,3 +103,30 @@ def test_both_systems_run_the_citation_step_when_asked():
     state = run_single_pass_rag(QUESTION, baseline_llm, _retriever(), cite=True)
     assert state["agent_supporting_facts"] == [["Scott Derrickson", 0]]
     assert state["predicted_supporting_facts"] == [["Scott Derrickson", 1]]
+
+
+def test_title_candidates_are_the_answer_and_multi_word_names_in_the_question():
+    assert title_candidates("Were Scott Derrickson and Ed Wood of the same nationality?", "yes") == [
+        "Scott Derrickson and Ed Wood", "Scott Derrickson", "Ed Wood",
+    ]
+    assert title_candidates(
+        "What position was held by the woman who portrayed Corliss Archer in the film Kiss and Tell?",
+        "Chief of Protocol",
+    ) == ["Chief of Protocol", "Corliss Archer", "Kiss and Tell"]
+    assert title_candidates('Which band released "Hail to the Thief" in 2003?', "2003") == ["Hail to the Thief"]
+    assert title_candidates("Who commanded Apollo 11?", "Neil Armstrong") == ["Neil Armstrong", "Apollo 11"]
+
+
+def test_citation_step_adds_pages_named_by_the_question_that_were_never_shown():
+    state = {
+        "question": QUESTION,
+        "final_answer": "no",
+        "predicted_supporting_facts": [],
+        "observed_supporting_facts": [["Scott Derrickson", 1]],  # Ed Wood's page was never shown
+    }
+    state = add_citation_step(state, FakeListChatModel(responses=['{"sentences": [2, 4]}']), _retriever())
+
+    assert state["citation"]["added_pages"] == ["Ed Wood"]
+    assert state["citation"]["candidate_pages"] == 2
+    assert state["predicted_supporting_facts"] == [["Scott Derrickson", 1], ["Ed Wood", 1]]
+    assert ["Ed Wood", 1] in state["observed_supporting_facts"]

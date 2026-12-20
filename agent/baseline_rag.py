@@ -1,7 +1,9 @@
 import time
 
+from agent.answer_checks import check_answer
 from agent.citation import add_citation_step
 from agent.parser import parse_baseline_output, parse_llm_usage
+from agent.prompt import ANSWER_RULES
 from agent.state import create_initial_state
 from tools.wikipedia import WikipediaToolSet
 
@@ -11,11 +13,7 @@ The context contains sentence labels such as [Wikipedia Title | sent 2]; these l
 Return EXACTLY one JSON object and no other text:
 {{"answer": "<short canonical answer only>", "supporting_facts": [["Exact Wikipedia title", <sentence_id>], ...]}}
 
-ANSWER RULES:
-- Derive the answer only from the provided context. For entity, date, number, and phrase answers, copy the exact concise wording from the context whenever possible. For yes/no and comparison questions, infer the concise answer ("yes" or "no") from the cited facts.
-- Use exactly "yes" or "no" for yes/no questions.
-- Prefer the exact concise answer wording from the context whenever possible; do not paraphrase, generalize, or shorten a multiword entity or noun phrase.
-- Do NOT write "The answer is ...", "Answer: ...", explanations, evidence, or full sentences in the answer field.
+""" + ANSWER_RULES + """
 
 SUPPORT RULES:
 - Cite ONLY sentence labels that appear in the provided context and are needed to justify the answer.
@@ -35,10 +33,11 @@ Question: {question}
 """
 
 
-def run_single_pass_rag(question, llm, toolset=None, cite=False):
+def run_single_pass_rag(question, llm, toolset=None, cite=False, checks=False):
     """Execute the one-retrieval, one-generation RAG baseline.
 
-    With cite=True the citation step then picks the supporting facts, as for ReAct.
+    As for ReAct, checks=True runs the answer checks and cite=True then runs the
+    citation step.
     """
     if toolset is None:
         toolset = WikipediaToolSet()
@@ -109,6 +108,8 @@ def run_single_pass_rag(question, llm, toolset=None, cite=False):
         for page in visited_pages
     ] or [{"source": "Question", "target": "Context", "label": "Single-pass retrieval"}]
 
+    if checks:
+        state = check_answer(state, llm, toolset)
     if cite:
         state = add_citation_step(state, llm, toolset)
     return state

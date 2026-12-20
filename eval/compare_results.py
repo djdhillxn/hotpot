@@ -57,6 +57,7 @@ COMPARABILITY_FIELDS = [
     ("rrf_k", ("retrieval_backend", "rrf_k")),
     ("dense model", ("retrieval_backend", "dense_model")),
     ("dense query device", ("retrieval_backend", "dense_query_device")),
+    ("dense search", ("retrieval_backend", "dense_search")),
     ("dense nprobe", ("retrieval_backend", "dense_nprobe")),
     (
         "corpus SHA-256",
@@ -107,6 +108,11 @@ COMPARABILITY_FIELDS = [
         ("retrieval_backend", "local_reranker", "batch_size"),
     ),
 ]
+
+
+# May be absent from both runs: runs before exact dense search have no "dense search",
+# and exact search has no nprobe.
+MAY_BE_ABSENT_FROM_BOTH = {"dense search", "dense nprobe"}
 
 
 class ComparisonValidationError(ValueError):
@@ -238,7 +244,9 @@ def validate_manifests(baseline_manifest, react_manifest):
     for label, path in COMPARABILITY_FIELDS:
         baseline_value = nested_get(baseline_manifest, path)
         react_value = nested_get(react_manifest, path)
-        if baseline_value is None or react_value is None:
+        if baseline_value is None and react_value is None and label in MAY_BE_ABSENT_FROM_BOTH:
+            matched[label] = None
+        elif baseline_value is None or react_value is None:
             mismatches.append((label, baseline_value, react_value, "missing"))
         elif baseline_value != react_value:
             mismatches.append((label, baseline_value, react_value, "different"))
@@ -299,6 +307,11 @@ def validate_protocol_contracts(baseline_manifest, react_manifest):
         "baseline must use one answer generation call per question, plus one citation call"
         " when the citation step is on",
     )
+    answer_checks = bool(baseline_manifest.get("answer_checks"))  # absent in runs before the checks
+    require(
+        answer_checks == bool(react_manifest.get("answer_checks")),
+        "baseline and ReAct must both use the answer checks, or neither",
+    )
     require(
         baseline_manifest.get("page_reranker_enabled") is True,
         "baseline page reranker must be enabled",
@@ -343,6 +356,7 @@ def validate_protocol_contracts(baseline_manifest, react_manifest):
 
     return {
         "citation_step": citation_step,
+        "answer_checks": answer_checks,
         "baseline": {
             "retrieval_calls_per_question": 1,
             "generation_calls_per_question": 1 + citation_step,
@@ -926,13 +940,16 @@ def write_report(
             "candidate_k",
             "rrf_k",
             "dense model",
+            "dense search",
             "dense nprobe",
             "page reranker model",
         ]:
             f.write(f"| {label} | `{validation['shared_settings'][label]}` |\n")
         f.write("\n**Intended experimental difference:** the baseline performs one retrieval and one generation over the top seven reranked pages; ReAct performs adaptive `search` / `lookup` actions with query-local page reranking, sentence-level evidence selection, and bounded persistent snippet memory.")
+        if validation["protocol_contracts"].get("answer_checks"):
+            f.write(" Both systems' answers then pass the same answer checks: an answer of the wrong type for its question (yes/no or not) goes to one fallback reader call over the full intros of the pages shown, and a copied page title loses its disambiguator.")
         if validation["protocol_contracts"].get("citation_step"):
-            f.write(" Both systems then make the same extra model call that picks the supporting sentences from the full intros of the pages they were shown.")
+            f.write(" Both systems then make the same extra model call that picks the supporting sentences from the full intros of the pages they were shown, plus pages named exactly by the answer or the question.")
         f.write("\n\n")
 
         f.write("## 2. Headline Official Metrics\n\n")

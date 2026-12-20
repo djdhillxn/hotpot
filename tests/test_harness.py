@@ -6,6 +6,7 @@ import pytest
 
 import eval.run_eval as harness
 from agent.citation import CITATION_PROMPT
+from agent.prompt import READER_PROMPT
 from eval.artifacts import compact_step, usage_from_steps
 
 
@@ -18,12 +19,18 @@ class _Reply:
 class StubLLM:
     """Answers the Scott Derrickson sample correctly and everything else with 'unknown'.
 
-    In the citation step it picks the first two numbered sentences.
+    In the citation step it picks the first two numbered sentences; as the fallback
+    reader it answers "yes".
     """
 
-    def invoke(self, prompt):
+    def bind(self, **kwargs):
+        return self
+
+    def invoke(self, prompt, **kwargs):
         if isinstance(prompt, list) and prompt[0] == ("system", CITATION_PROMPT):
             return _Reply('{"sentences": [1, 2]}')
+        if isinstance(prompt, list) and prompt[0] == ("system", READER_PROMPT):
+            return _Reply("The pages do not say.\nAnswer: yes")
         if "Scott Derrickson" in str(prompt):
             return _Reply('{"answer": "no", "supporting_facts": [["Scott Derrickson", 0]]}')
         return _Reply('{"answer": "unknown", "supporting_facts": []}')
@@ -91,17 +98,26 @@ def test_run_writes_artifacts_that_agree_with_official_evaluator(tmp_path, offli
     assert manifest["status"] == "complete"
     assert manifest["runner"] == "single_pass_rag"
     assert manifest["official_evaluator_agrees"] is True
-    assert manifest["official_evaluator"]["em"] == pytest.approx(0.25)
+    assert manifest["official_evaluator"]["em"] == pytest.approx(0.5)
     assert manifest["settings"]["retrieval_mode"] == "offline"
 
     # The citation step (on by default) is one more model call per question that saw a page.
     # Offline search finds no page for the Avatar/Titanic question, so 3 of 4 get the call.
     # The baseline loads one page here, so citing its sentences 0 and 1 hits one of two gold facts.
+    # The answer checks (on by default) send that yes/no question's "unknown" to the fallback
+    # reader, whose "yes" is right: one more call there, and Answer EM goes from 0.25 to 0.5.
     assert manifest["generation_calls_per_question"] == 2
-    assert manifest["usage"]["llm_calls_per_question"] == 1.75
-    assert manifest["usage"]["prompt_tokens_per_question"] == 175.0
+    assert manifest["answer_checks"] is True
+    assert manifest["usage"]["llm_calls_per_question"] == 2.0
+    assert manifest["usage"]["prompt_tokens_per_question"] == 200.0
     by_id = {record["id"]: record for record in records}  # the JSONL is in completion order
     assert by_id["sample_4"]["visited_pages"] == [] and "citation" not in by_id["sample_4"]
+    checked = by_id["sample_4"]
+    assert (checked["agent_answer"], checked["pred_answer"]) == ("unknown", "yes")
+    assert (checked["agent_exact_match"], checked["exact_match"]) == (False, True)
+    assert checked["answer_check"]["problem"] == "yes/no question without a yes/no answer"
+    assert "answer_check" not in results[3] and results[3]["agent_answer"] == "unknown"
+    assert "without the answer checks: Answer EM 25.00" in (out / "run.log").read_text()
     first = by_id["sample_1"]
     assert first["agent_supporting_facts"] == [["Scott Derrickson", 0]]
     assert first["predicted_supporting_facts"] == [["Scott Derrickson", 0], ["Scott Derrickson", 1]]
@@ -110,12 +126,17 @@ def test_run_writes_artifacts_that_agree_with_official_evaluator(tmp_path, offli
     assert "citation" not in results[0] and "agent_sp_f1" in results[0]
     assert "system's own citations" in (out / "run.log").read_text()
 
-    plain = harness.run("baseline", dict(offline_settings, citation_step=False), str(tmp_path / "plain"))
+    plain = harness.run(
+        "baseline", dict(offline_settings, citation_step=False, answer_checks=False), str(tmp_path / "plain")
+    )
     assert plain["usage"]["llm_calls_per_question"] == 1.0
     assert plain["generation_calls_per_question"] == 1
-    plain_first = next(r for r in _read_jsonl(tmp_path / "plain" / "trajectories.jsonl") if r["id"] == "sample_1")
-    assert plain_first["predicted_supporting_facts"] == [["Scott Derrickson", 0]]
-    assert not {"citation", "agent_supporting_facts", "agent_sp_f1"} & plain_first.keys()
+    plain_records = {r["id"]: r for r in _read_jsonl(tmp_path / "plain" / "trajectories.jsonl")}
+    assert plain_records["sample_1"]["predicted_supporting_facts"] == [["Scott Derrickson", 0]]
+    assert plain_records["sample_4"]["pred_answer"] == "unknown"
+    assert not {"citation", "agent_supporting_facts", "agent_sp_f1", "answer_check", "agent_answer"} & (
+        plain_records["sample_1"].keys() | plain_records["sample_4"].keys()
+    )
 
 
 def test_resume_skips_saved_questions_and_survives_a_torn_line(tmp_path, offline_settings):

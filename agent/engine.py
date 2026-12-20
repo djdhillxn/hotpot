@@ -3,9 +3,10 @@ import time
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import StateGraph, END
 
-from agent.prompt import REACT_SYSTEM_PROMPT, FORCED_SYNTHESIS_PROMPT_SYSTEM
+from agent.answer_checks import check_answer, reader_answer, reader_evidence
+from agent.prompt import REACT_SYSTEM_PROMPT
 from agent.citation import add_citation_step
-from agent.parser import parse_llm_usage, parse_react_output, parse_supporting_facts, _canonical_answer_text
+from agent.parser import parse_llm_usage, parse_react_output, parse_supporting_facts
 from agent.state import create_initial_state
 from tools.wikipedia import WikipediaToolSet
 from config import MAX_AGENT_HOPS
@@ -235,113 +236,25 @@ def create_react_agent_graph(llm, toolset=None, max_hops=MAX_AGENT_HOPS):
 
         return updates
 
-    def synthesis_node(state):
-        synthesis_llm = llm.bind(max_tokens=150)
-        evidence_context = state.get("active_evidence_context", "").strip()
-        evidence_block = f"{evidence_context}\n\n" if evidence_context else ""
-        messages = [
-            SystemMessage(content=FORCED_SYNTHESIS_PROMPT_SYSTEM),
-            HumanMessage(
-                content=(
-                    f"Question: {state['question']}\n"
-                    f"{evidence_block}"
-                    f"Reasoning / Action History:\n{state.get('scratchpad', '')}"
-                )
-            ),
-        ]
-
-        llm_started = time.perf_counter()
-        response = synthesis_llm.invoke(messages)
-        llm_latency = time.perf_counter() - llm_started
-        response_text = _get_response_text(response)
-
-        thought, raw_action, action_type, action_arg = parse_react_output(response_text)
-        parsed_supporting_facts = parse_supporting_facts(response_text)
-        supporting_facts, invalid_supporting_facts = _validate_supporting_facts(
-            parsed_supporting_facts, state.get("observed_supporting_facts", [])
-        )
-
-        candidate_answer = ""
-        if action_type == "finish" and action_arg.strip():
-            candidate_answer = _canonical_answer_text(action_arg)
-
-        if not candidate_answer:
-            import re
-            cleaned_text = re.sub(r"(?i)\n?\s*Support\s*:\s*\[.*\]\s*$", "", response_text).strip()
-            lines = [l.strip() for l in cleaned_text.split("\n") if l.strip()]
-            for line in reversed(lines):
-                cleaned_line = _canonical_answer_text(line)
-                if cleaned_line and not cleaned_line.lower().startswith("support"):
-                    candidate_answer = cleaned_line
-                    break
-
-        if not candidate_answer:
-            candidate_answer = "unknown"
-
-        final_answer = candidate_answer
-        final_action = f"finish[{final_answer}]"
-
-        step_record = {
-            "step": state.get("step_count", 0) + 1,
-            "thought": "Search budget exhausted; synthesizing the best answer from gathered evidence.",
-            "action": final_action,
-            "action_type": "finish",
-            "action_arg": final_answer,
-            "supporting_facts": supporting_facts,
-            "invalid_supporting_facts": invalid_supporting_facts,
-            "raw_model_output": response_text,
-            "llm_latency_seconds": round(llm_latency, 6),
-            "llm_usage": parse_llm_usage(response),
-            "observation": "",
-        }
-
-        updates = dict(state)
-        updates["current_action_type"] = "finish"
-        updates["current_action_arg"] = final_answer
-        updates["final_answer"] = final_answer
-        updates["predicted_supporting_facts"] = supporting_facts
-        updates["invalid_supporting_facts"] = invalid_supporting_facts
-        updates["steps"] = list(state.get("steps", [])) + [step_record]
-        return updates
-
+    # A run that uses up its step budget ends without an answer; run_react_agent then
+    # hands it to the fallback reader.
     def route_after_agent(state):
-        action_type = state.get("current_action_type")
-        step_count = state.get("step_count", 0)
-        if action_type == "finish":
+        if state.get("current_action_type") == "finish" or state.get("step_count", 0) >= max_hops:
             return "end"
-        if step_count >= max_hops:
-            return "synthesize"
         return "tool"
 
     def route_after_tool(state):
         if state.get("step_count", 0) >= max_hops:
-            return "synthesize"
+            return "end"
         return "agent"
 
     workflow = StateGraph(dict)
     workflow.add_node("agent", agent_node)
     workflow.add_node("tool", tool_node)
-    workflow.add_node("synthesize", synthesis_node)
 
     workflow.set_entry_point("agent")
-    workflow.add_conditional_edges(
-        "agent",
-        route_after_agent,
-        {
-            "tool": "tool",
-            "synthesize": "synthesize",
-            "end": END,
-        },
-    )
-    workflow.add_conditional_edges(
-        "tool",
-        route_after_tool,
-        {
-            "agent": "agent",
-            "synthesize": "synthesize",
-        },
-    )
-    workflow.add_edge("synthesize", END)
+    workflow.add_conditional_edges("agent", route_after_agent, {"tool": "tool", "end": END})
+    workflow.add_conditional_edges("tool", route_after_tool, {"agent": "agent", "end": END})
 
     return workflow.compile()
 
@@ -358,8 +271,37 @@ def get_compiled_react_agent_graph(llm, max_hops=MAX_AGENT_HOPS):
     return graph
 
 
-def run_react_agent(question, llm, toolset=None, max_hops=MAX_AGENT_HOPS, cite=False):
-    """Run the ReAct loop; with cite=True the citation step then picks the supporting facts."""
+def answer_with_reader(state, llm, toolset):
+    """The run ended without an answer, usually because the step budget ran out: one
+    fallback reader call answers from the pages read, recorded as a final finish step.
+    The reader cites nothing, so such runs get their supporting facts from the citation
+    step alone."""
+    reply = reader_answer(state["question"], reader_evidence(state, toolset), llm)
+    answer = reply["answer"]
+    state["steps"] = list(state.get("steps") or []) + [{
+        "step": state.get("step_count", 0) + 1,
+        "thought": "No answer within the step budget; the fallback reader answers from the pages read.",
+        "action": f"finish[{answer}]",
+        "action_type": "finish",
+        "action_arg": answer,
+        "supporting_facts": [],
+        "invalid_supporting_facts": [],
+        "raw_model_output": reply["raw_model_output"],
+        "llm_latency_seconds": reply["llm_latency_seconds"],
+        "llm_usage": reply["llm_usage"],
+        "observation": "",
+    }]
+    state["final_answer"] = answer
+    state["answered_by_reader"] = True
+    return state
+
+
+def run_react_agent(question, llm, toolset=None, max_hops=MAX_AGENT_HOPS, cite=False, checks=False):
+    """Run the ReAct loop, then the fallback reader if it ended without an answer.
+
+    With checks=True the answer checks run next (agent/answer_checks.py); with cite=True
+    the citation step then picks the supporting facts (agent/citation.py).
+    """
     if toolset is None:
         toolset = WikipediaToolSet()
     elif hasattr(toolset, "reset"):
@@ -369,6 +311,10 @@ def run_react_agent(question, llm, toolset=None, max_hops=MAX_AGENT_HOPS, cite=F
     initial_state = create_initial_state(question)
     initial_state["toolset"] = toolset
     final_state = graph.invoke(initial_state)
+    if not str(final_state.get("final_answer") or "").strip():
+        final_state = answer_with_reader(final_state, llm, toolset)
+    if checks:
+        final_state = check_answer(final_state, llm, toolset)
     if cite:
         final_state = add_citation_step(final_state, llm, toolset)
     return final_state

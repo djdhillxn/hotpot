@@ -21,6 +21,53 @@ from config import (
 from retrieval.reranker import CrossEncoderReranker
 
 BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
+DENSE_SEARCHES = ("ivfpq", "exact")
+
+
+class ExactDenseIndex:
+    """Exact inner-product search over every stored document embedding.
+
+    The IVF-PQ index (dense.faiss) compresses each vector to 96 bytes and searches only
+    nprobe of its 4096 clusters; this searches all 5.2M full vectors instead. On a GPU
+    the rows sit in fp16 (5.2M x 768 is 8 GB) and one search reads them all, a few
+    milliseconds on an A100; on CPU they are float32 in RAM (16 GB). search() matches
+    faiss: (scores, ids) arrays of shape (queries, k).
+    """
+
+    def __init__(self, embeddings_path, ids_path, device="cpu", chunk_rows=1 << 20):
+        rows = np.load(embeddings_path, mmap_mode="r")
+        self.ids = np.load(ids_path)
+        if rows.ndim != 2 or len(self.ids) != rows.shape[0]:
+            raise ValueError(f"{embeddings_path} and {ids_path} do not describe the same documents.")
+        self.ntotal = int(rows.shape[0])
+        self.device = str(device)
+        self._lock = threading.Lock()
+        self._torch = None
+        if self.device.startswith("cuda"):
+            import torch
+
+            self._torch = torch
+            self.matrix = torch.empty(rows.shape, dtype=torch.float16, device=self.device)
+            for start in range(0, self.ntotal, chunk_rows):  # copy in slices: no 8 GB host copy
+                block = np.ascontiguousarray(rows[start : start + chunk_rows], dtype=np.float16)
+                self.matrix[start : start + len(block)].copy_(torch.from_numpy(block))
+        else:
+            self.matrix = np.asarray(rows, dtype=np.float32)
+
+    def search(self, queries, k):
+        k = min(int(k), self.ntotal)
+        queries = np.ascontiguousarray(queries, dtype=np.float32)
+        if self._torch is None:
+            scores = queries @ self.matrix.T
+            top = np.argpartition(-scores, k - 1, axis=1)[:, :k]
+            top_scores = np.take_along_axis(scores, top, axis=1)
+            order = np.argsort(-top_scores, axis=1, kind="stable")
+            return np.take_along_axis(top_scores, order, axis=1), self.ids[np.take_along_axis(top, order, axis=1)]
+        torch = self._torch
+        with self._lock, torch.inference_mode():
+            query_rows = torch.from_numpy(queries).to(self.device, dtype=torch.float16)
+            scores, top = torch.topk(query_rows @ self.matrix.T, k, dim=1)
+            return scores.float().cpu().numpy(), self.ids[top.cpu().numpy()]
 
 
 def reciprocal_rank_fusion(sparse_hits, dense_hits, rrf_k=60):
@@ -75,6 +122,14 @@ def _page_sentences(documents, backend, title):
     return list(doc.get("sentences") or []) if doc else None
 
 
+def _find_page(backend, title):
+    """The page whose title is exactly `title` (any case), as {"title", "sentences"}, or None."""
+    doc = backend.get_doc_by_title(title)
+    if not doc or not doc.get("sentences"):
+        return None
+    return {"title": doc["title"], "sentences": list(doc["sentences"])}
+
+
 class FullWikiSearchBackend:
     """Shared read-only global retrieval backend.
 
@@ -92,6 +147,7 @@ class FullWikiSearchBackend:
         rrf_k=FULLWIKI_RRF_K,
         dense_query_device=DENSE_QUERY_DEVICE,
         dense_nprobe=None,
+        dense_search="ivfpq",
         local_reranker_model=None,
         local_reranker_device="cpu",
         local_reranker_max_length=512,
@@ -99,6 +155,9 @@ class FullWikiSearchBackend:
     ):
         if mode not in {"bm25", "dense", "hybrid"}:
             raise ValueError("mode must be one of: bm25, dense, hybrid")
+        if dense_search not in DENSE_SEARCHES:
+            raise ValueError(f"dense_search must be one of: {', '.join(DENSE_SEARCHES)}")
+        self.dense_search = dense_search
 
         self.mode = mode
         self.candidate_k = int(candidate_k)
@@ -295,33 +354,44 @@ class FullWikiSearchBackend:
 
     def _load_dense_backend(self):
         try:
-            import faiss
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:
-            raise RuntimeError(
-                "Dense FullWiki retrieval requires faiss-cpu and sentence-transformers."
-            ) from exc
-
-        if not os.path.isfile(self.dense_index_path):
-            raise FileNotFoundError(
-                f"Dense index not found at {self.dense_index_path}. Run retrieval/build_fullwiki_index.py first."
-            )
+            raise RuntimeError("Dense FullWiki retrieval requires sentence-transformers.") from exc
 
         dense_manifest = self.manifest.get("dense", {})
         self.dense_model_name = dense_manifest.get("model", "BAAI/bge-base-en-v1.5")
-        nprobe = self._requested_dense_nprobe
-        if nprobe is None:
-            nprobe = dense_manifest.get("nprobe", 16)
-        self.dense_nprobe = int(nprobe)
-        self.faiss = faiss
+        if self.dense_search == "exact":
+            index_dir = os.path.dirname(os.path.abspath(self.dense_index_path))
+            embeddings_path = os.path.join(index_dir, dense_manifest.get("embeddings_file", "dense_embeddings.npy"))
+            ids_path = os.path.join(index_dir, dense_manifest.get("ids_file", "dense_ids.npy"))
+            if not (os.path.isfile(embeddings_path) and os.path.isfile(ids_path)):
+                raise FileNotFoundError(
+                    f"Exact dense search needs {embeddings_path} and {ids_path}, which "
+                    "retrieval/build_fullwiki_index.py writes; use dense_search=ivfpq with an older index."
+                )
+            self.dense_index = ExactDenseIndex(embeddings_path, ids_path, device=self.dense_query_device)
+        else:
+            try:
+                import faiss
+            except ImportError as exc:
+                raise RuntimeError("IVF-PQ dense search requires faiss-cpu.") from exc
+            if not os.path.isfile(self.dense_index_path):
+                raise FileNotFoundError(
+                    f"Dense index not found at {self.dense_index_path}. Run retrieval/build_fullwiki_index.py first."
+                )
+            nprobe = self._requested_dense_nprobe
+            if nprobe is None:
+                nprobe = dense_manifest.get("nprobe", 16)
+            self.dense_nprobe = int(nprobe)
+            self.faiss = faiss
 
-        # Set FAISS OpenMP threads explicitly to prevent CPU oversubscription across 64 workers
-        faiss_omp_threads = int(os.getenv("FAISS_OMP_NUM_THREADS", "1"))
-        faiss.omp_set_num_threads(faiss_omp_threads)
+            # Set FAISS OpenMP threads explicitly to prevent CPU oversubscription across 64 workers
+            faiss_omp_threads = int(os.getenv("FAISS_OMP_NUM_THREADS", "1"))
+            faiss.omp_set_num_threads(faiss_omp_threads)
 
-        self.dense_index = faiss.read_index(self.dense_index_path)
-        if hasattr(self.dense_index, "nprobe"):
-            self.dense_index.nprobe = self.dense_nprobe
+            self.dense_index = faiss.read_index(self.dense_index_path)
+            if hasattr(self.dense_index, "nprobe"):
+                self.dense_index.nprobe = self.dense_nprobe
         self.encoder = SentenceTransformer(self.dense_model_name, device=self.dense_query_device)
 
         # Central Dense Query Batching Queue & Worker
@@ -690,6 +760,7 @@ class FullWikiSearchBackend:
             "dense_index_path": os.path.abspath(self.dense_index_path) if self.mode in {"dense", "hybrid"} else None,
             "dense_model": self.dense_model_name,
             "dense_query_device": self.dense_query_device if self.mode in {"dense", "hybrid"} else None,
+            "dense_search": self.dense_search if self.mode in {"dense", "hybrid"} else None,
             "dense_nprobe": self.dense_nprobe,
             "local_reranker": (
                 self.local_reranker.describe() if self.local_reranker is not None else None
@@ -741,6 +812,10 @@ class FullWikiRerankedBaselineRetriever:
     def page_sentences(self, title):
         """A page's full intro, indexed by HotpotQA sent_id (None if unknown)."""
         return _page_sentences(self.shown_pages, self.backend, title)
+
+    def find_page(self, title):
+        """The page whose title is exactly `title` (any case), as {"title", "sentences"}, or None."""
+        return _find_page(self.backend, title)
 
     @staticmethod
     def _logged_hit(hit):
@@ -994,6 +1069,10 @@ class FullWikiRetriever:
         return _page_sentences(
             (entry["document"] for entry in self._evidence_archive.values()), self.backend, title
         )
+
+    def find_page(self, title):
+        """The page whose title is exactly `title` (any case), as {"title", "sentences"}, or None."""
+        return _find_page(self.backend, title)
 
     @property
     def evidence_archive_count(self):

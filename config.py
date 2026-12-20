@@ -90,6 +90,6 @@ DENSE_EMBEDDING_MODEL = "BAAI/bge-base-en-v1.5"
 DENSE_QUERY_DEVICE = "cpu"
 FULLWIKI_FAISS_FACTORY = "IVF4096,PQ96x8"
 FULLWIKI_DENSE_TRAIN_SIZE = 200000
-FULLWIKI_DENSE_NPROBE = 32  # written into the index manifest at build time
+FULLWIKI_DENSE_NPROBE = 64  # written into the index manifest at build time (v1 indexes used 32)
 FULLWIKI_SEARCH_CANDIDATES = 50
 FULLWIKI_RRF_K = 60

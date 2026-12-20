@@ -6,6 +6,7 @@ import unittest
 from eval.compare_results import (
     ComparisonValidationError,
     compare_results,
+    validate_manifests,
     validate_protocol_contracts,
     validate_record_alignment,
 )
@@ -102,6 +103,30 @@ class TestCompareResults(unittest.TestCase):
         react["citation_step"] = False
         with self.assertRaises(ComparisonValidationError):
             validate_protocol_contracts(baseline, react)
+
+    def test_protocol_requires_both_runs_to_agree_on_the_answer_checks(self):
+        baseline = self._manifest("single_pass_rag", 30)
+        react = self._manifest("react", 80)
+        baseline["answer_checks"] = react["answer_checks"] = True
+        self.assertTrue(validate_protocol_contracts(baseline, react)["answer_checks"])
+
+        react["answer_checks"] = False
+        with self.assertRaises(ComparisonValidationError):
+            validate_protocol_contracts(baseline, react)
+
+    def test_dense_search_must_match_but_exact_search_needs_no_nprobe(self):
+        baseline = self._manifest("single_pass_rag", 30)
+        react = self._manifest("react", 80)
+        self.assertIsNone(validate_manifests(baseline, react)["dense search"])  # runs before the field
+
+        for manifest in (baseline, react):
+            manifest["retrieval_backend"].update({"dense_search": "exact", "dense_nprobe": None})
+        shared = validate_manifests(baseline, react)
+        self.assertEqual((shared["dense search"], shared["dense nprobe"]), ("exact", None))
+
+        react["retrieval_backend"].update({"dense_search": "ivfpq", "dense_nprobe": 64})
+        with self.assertRaises(ComparisonValidationError):
+            validate_manifests(baseline, react)
 
     def test_record_alignment_rejects_gold_mismatch(self):
         baseline = [self._record("q1", "bridge", False, False, 0.0, 1.0, 1)]

@@ -134,6 +134,30 @@ def _make_faiss_index(faiss, dimension, factory):
     return index
 
 
+def build_title_map(corpus_dir, path, force=False):
+    """title_to_doc_id.json: lower-cased page title -> page id, for exact-title lookups.
+
+    Without it, FullWikiSearchBackend.get_doc_by_title falls back to a Lucene phrase
+    search over the top 10 hits, which misses common titles. On a clash of lower-cased
+    titles the later page wins, as in tools/build_hyperlink_graph.py.
+    """
+    path = Path(path)
+    if path.exists() and not force:
+        print(f"Title map already exists at {path}; skipping.")
+        with open(path, encoding="utf-8") as f:
+            return {"file": path.name, "title_count": len(json.load(f))}
+    title_to_doc_id = {}
+    for row in tqdm(iter_corpus_rows(corpus_dir), desc="Mapping page titles to ids", unit="doc"):
+        title = str(row.get("title") or "").strip()
+        if title:
+            title_to_doc_id[title.lower()] = str(row["id"])
+    tmp_path = path.with_name(path.name + ".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(title_to_doc_id, f, ensure_ascii=False)
+    os.replace(tmp_path, path)
+    return {"file": path.name, "title_count": len(title_to_doc_id)}
+
+
 def build_dense_index(
     corpus_dir,
     index_path,
@@ -141,15 +165,25 @@ def build_dense_index(
     factory=FULLWIKI_FAISS_FACTORY,
     train_size=FULLWIKI_DENSE_TRAIN_SIZE,
     nprobe=FULLWIKI_DENSE_NPROBE,
-    batch_size=128,
+    batch_size=256,
     device="cuda",
     sampling_seed=13,
     force=False,
+    encode_chunk_size=16384,
 ):
+    """Build the IVF-PQ index and, in the same encoding pass, store every embedding.
+
+    dense_embeddings.npy (float16, one row per document, 8 GB for the full corpus) and
+    dense_ids.npy (the matching page ids) next to the index serve exact search
+    (dense_search=exact in the evaluation settings).
+    """
     index_path = Path(index_path)
     metadata_path = Path(str(index_path) + ".json")
-    if index_path.exists() and metadata_path.exists() and not force:
-        print(f"Dense FAISS index already exists at {index_path}; skipping.")
+    embeddings_path = index_path.parent / "dense_embeddings.npy"
+    ids_path = index_path.parent / "dense_ids.npy"
+    outputs = (index_path, metadata_path, embeddings_path, ids_path)
+    if all(path.exists() for path in outputs) and not force:
+        print(f"Dense FAISS index and stored embeddings already exist at {index_path.parent}; skipping.")
         with open(metadata_path, encoding="utf-8") as f:
             return json.load(f)
     index_path.parent.mkdir(parents=True, exist_ok=True)
@@ -191,8 +225,8 @@ def build_dense_index(
         ).astype("float32")
 
     training_embeddings = []
-    for start in tqdm(range(0, len(train_texts), batch_size), desc="Encoding dense training sample", unit="batch"):
-        training_embeddings.append(encode_texts(train_texts[start : start + batch_size]))
+    for start in tqdm(range(0, len(train_texts), encode_chunk_size), desc="Encoding dense training sample", unit="chunk"):
+        training_embeddings.append(encode_texts(train_texts[start : start + encode_chunk_size]))
     training_embeddings = np.concatenate(training_embeddings, axis=0)
 
     if not index.is_trained:
@@ -201,30 +235,42 @@ def build_dense_index(
     del training_embeddings
     del train_texts
 
-    # Re-scan the corpus and encode every document exactly once for the persistent
-    # index. Wikipedia numeric page IDs are used as FAISS IDs so dense hits can be
-    # hydrated directly from the Lucene raw-document store.
+    # Re-scan the corpus and encode every document exactly once. Wikipedia numeric page
+    # IDs are the FAISS IDs, so dense hits can be hydrated directly from the Lucene
+    # raw-document store; the same vectors go to dense_embeddings.npy in corpus order.
+    # Encoding thousands of texts per call lets sentence-transformers sort them by length,
+    # which cuts padding.
+    embeddings_file = np.lib.format.open_memmap(embeddings_path, mode="w+", dtype=np.float16, shape=(seen, dimension))
+    ids_file = np.lib.format.open_memmap(ids_path, mode="w+", dtype=np.int64, shape=(seen,))
     total_added = 0
-    batch_rows = []
-    pbar = tqdm(desc="Encoding + adding FullWiki dense vectors", unit="doc")
-    for row in iter_corpus_rows(corpus_dir):
-        batch_rows.append(row)
-        if len(batch_rows) < batch_size:
-            continue
-        embeddings = encode_texts([item["contents"] for item in batch_rows])
-        ids = np.array([int(item["id"]) for item in batch_rows], dtype="int64")
-        index.add_with_ids(embeddings, ids)
-        total_added += len(batch_rows)
-        pbar.update(len(batch_rows))
-        batch_rows = []
+    pbar = tqdm(total=seen, desc="Encoding + adding FullWiki dense vectors", unit="doc")
 
-    if batch_rows:
-        embeddings = encode_texts([item["contents"] for item in batch_rows])
-        ids = np.array([int(item["id"]) for item in batch_rows], dtype="int64")
+    def add_chunk(rows):
+        nonlocal total_added
+        if total_added + len(rows) > seen:
+            raise RuntimeError("The corpus grew between the sampling and encoding passes.")
+        embeddings = encode_texts([item["contents"] for item in rows])
+        ids = np.array([int(item["id"]) for item in rows], dtype="int64")
         index.add_with_ids(embeddings, ids)
-        total_added += len(batch_rows)
-        pbar.update(len(batch_rows))
+        embeddings_file[total_added : total_added + len(rows)] = embeddings.astype(np.float16)
+        ids_file[total_added : total_added + len(rows)] = ids
+        total_added += len(rows)
+        pbar.update(len(rows))
+
+    chunk = []
+    for row in iter_corpus_rows(corpus_dir):
+        chunk.append(row)
+        if len(chunk) == encode_chunk_size:
+            add_chunk(chunk)
+            chunk = []
+    if chunk:
+        add_chunk(chunk)
     pbar.close()
+    if total_added != seen:
+        raise RuntimeError(f"Encoded {total_added:,} documents, but the sampling pass counted {seen:,}.")
+    embeddings_file.flush()
+    ids_file.flush()
+    del embeddings_file, ids_file
 
     if hasattr(index, "nprobe"):
         index.nprobe = int(nprobe)
@@ -240,6 +286,9 @@ def build_dense_index(
         "document_count": int(index.ntotal),
         "normalized_embeddings": True,
         "metric": "inner_product_on_L2_normalized_vectors",
+        "embeddings_file": embeddings_path.name,
+        "embeddings_dtype": "float16",
+        "ids_file": ids_path.name,
     }
     with open(metadata_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2, ensure_ascii=False)
@@ -270,7 +319,7 @@ def main():
     parser.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--dense-model", default=DENSE_EMBEDDING_MODEL)
     parser.add_argument("--dense-device", default="cuda")
-    parser.add_argument("--dense-batch-size", type=int, default=128)
+    parser.add_argument("--dense-batch-size", type=int, default=256)
     parser.add_argument("--dense-factory", default=FULLWIKI_FAISS_FACTORY)
     parser.add_argument("--dense-train-size", type=int, default=FULLWIKI_DENSE_TRAIN_SIZE)
     parser.add_argument("--nprobe", type=int, default=FULLWIKI_DENSE_NPROBE)
@@ -278,6 +327,7 @@ def main():
     parser.add_argument("--force-corpus", action="store_true")
     parser.add_argument("--force-bm25", action="store_true")
     parser.add_argument("--force-dense", action="store_true")
+    parser.add_argument("--force-title-map", action="store_true")
     args = parser.parse_args()
 
     verify_environment(require_dense=True)
@@ -308,6 +358,9 @@ def main():
         device=args.dense_device,
         force=args.force_dense,
     )
+    title_map = build_title_map(
+        args.corpus_dir, os.path.join(args.index_dir, "title_to_doc_id.json"), force=args.force_title_map
+    )
     counts = verify_indexes(
         bm25_dir,
         dense_path,
@@ -330,6 +383,7 @@ def main():
             "fusion": "reciprocal_rank_fusion",
             "rrf_k": FULLWIKI_RRF_K,
         },
+        "title_map": title_map,
     }
     manifest_path = Path(args.index_dir) / "manifest.json"
     with open(manifest_path, "w", encoding="utf-8") as f:
@@ -337,7 +391,8 @@ def main():
 
     print("\nFullWiki indexes are ready.")
     print(f"BM25:   {bm25_dir}")
-    print(f"Dense:  {dense_path}")
+    print(f"Dense:  {dense_path} (+ dense_embeddings.npy, dense_ids.npy for exact search)")
+    print(f"Titles: {os.path.join(args.index_dir, title_map['file'])}")
     print(f"Manifest: {manifest_path}")
 
 

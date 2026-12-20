@@ -126,11 +126,11 @@ with tab1:
 
                 if engine_mode == "ReAct Multi-Hop Agent":
                     final_state = run_react_agent(
-                        question=user_question, llm=llm, toolset=toolset, max_hops=max_hops, cite=True
+                        question=user_question, llm=llm, toolset=toolset, max_hops=max_hops, cite=True, checks=True
                     )
                 else:
                     final_state = run_single_pass_rag(
-                        question=user_question, llm=llm, toolset=toolset, cite=True
+                        question=user_question, llm=llm, toolset=toolset, cite=True, checks=True
                     )
 
                 st.success(f"{engine_mode} Execution Complete.")
@@ -203,9 +203,9 @@ with tab2:
                 for idx, s in enumerate(samples):
                     toolset = LocalHotpotRetriever(context_paragraphs=s.get("context", []))
                     if eval_engine == "ReAct Multi-Hop Agent":
-                        state = run_react_agent(question=s["question"], llm=llm, toolset=toolset, cite=True)
+                        state = run_react_agent(question=s["question"], llm=llm, toolset=toolset, cite=True, checks=True)
                     else:
-                        state = run_single_pass_rag(question=s["question"], llm=llm, toolset=toolset, cite=True)
+                        state = run_single_pass_rag(question=s["question"], llm=llm, toolset=toolset, cite=True, checks=True)
 
                     pred = state.get("final_answer") or ""
                     eval_m = evaluate_prediction(

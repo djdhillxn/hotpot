@@ -1,3 +1,11 @@
+# How every answer should look: shared by the ReAct agent, the single-pass baseline and
+# the fallback reader (agent/answer_checks.py), so both systems get the same instructions.
+ANSWER_RULES = """ANSWER RULES:
+- Use only the evidence you were shown.
+- Give the shortest exact span that answers the question, copied from the evidence: usually an entity, date, number or short phrase. Keep a name whole ("Christopher Nolan", not "Nolan"), but add no description or qualifier that the question does not ask for.
+- Answer exactly "yes" or "no" only for a yes/no question. When the question names options joined by "or" ("Who was born first, A or B?"), answer with one of the options.
+- No explanations, full sentences, "The answer is ..." or "Answer: ..." inside the answer."""
+
 REACT_SYSTEM_PROMPT = """Solve a multi-step, multi-hop question-answering task by alternating between Thought, Action, and Observation.
 
 You have access to the following tools:
@@ -15,11 +23,7 @@ Thought: <brief evidence-based synthesis>
 Action: finish[<short canonical answer only>]
 Support: [["Exact Wikipedia title", <sentence_id>], ...]
 
-FINAL ANSWER RULES:
-- Derive the answer only from observed evidence. For entity, date, number, and phrase answers, copy the exact concise wording from the evidence whenever possible. For yes/no and comparison questions, infer the concise answer ("yes" or "no") from the cited facts.
-- Prefer the exact concise answer wording from the evidence whenever possible; do not paraphrase, generalize, or shorten a multiword entity or noun phrase.
-- Use exactly "yes" or "no" for yes/no questions.
-- Do NOT write "The answer is ...", "Answer: ...", explanations, evidence, or full sentences inside finish[...].
+""" + ANSWER_RULES + """
 - Put evidence citations only on the Support line.
 
 DO NOT write "Observation:" yourself. The system provides the Observation after search/lookup.
@@ -53,7 +57,7 @@ Support: [["Albert Einstein", 1], ["Niels Bohr", 1]]
 
 ---
 EXAMPLE 2:
-Question: What is the birthplace of the director of the 2010 film Inception?
+Question: In which city was the director of the 2010 film Inception born?
 Thought: I need to find who directed the film Inception.
 Action: search[Inception]
 Observation: Loaded [Inception] (rank 1).
@@ -63,8 +67,8 @@ Action: search[Christopher Nolan]
 Observation: Loaded [Christopher Nolan] (rank 1).
 [Christopher Nolan | sent 0] Christopher Edward Nolan (born 30 July 1970) is a British-American film director.
 [Christopher Nolan | sent 1] He was born in London, England.
-Thought: Observed evidence states Christopher Nolan was born in London, England.
-Action: finish[London, England]
+Thought: Christopher Nolan was born in London, and the question asks only for the city.
+Action: finish[London]
 Support: [["Inception", 0], ["Christopher Nolan", 1]]
 
 ---
@@ -82,33 +86,14 @@ Observation: Loaded [Microsoft] (rank 1).
 Thought: I will lookup where Microsoft's headquarters is located on the Microsoft page.
 Action: lookup[headquarters]
 Observation: (Result 1/1) [Microsoft | sent 4] Its corporate headquarters is located in Redmond, Washington.
-Thought: Microsoft's headquarters is in Redmond, Washington. I have sufficient evidence to answer immediately.
-Action: finish[Redmond, Washington]
+Thought: Microsoft's headquarters is in Redmond. I have sufficient evidence to answer immediately.
+Action: finish[Redmond]
 Support: [["Bill Gates", 1], ["Microsoft", 4]]
 """
 
-FORCED_SYNTHESIS_PROMPT_SYSTEM = """You have exhausted the allowed search/lookup budget for this question.
+# The fallback reader: one call over every page a system was shown, used when ReAct runs
+# out of steps or an answer fails a check (agent/answer_checks.py).
+READER_PROMPT = """You answer a multi-hop question from Wikipedia evidence. First think briefly, in at most three sentences, about which facts lead from the question to the answer. Then write the answer on the last line, in this form:
+Answer: <answer>
 
-Using ONLY the evidence already present in the trajectory below, provide the best supported final answer. Do not request another search or lookup. Do not return an empty answer.
-
-Return EXACTLY these two lines:
-Action: finish[<short canonical answer only>]
-Support: [["Exact Wikipedia title", <sentence_id>], ...]
-
-FINAL ANSWER RULES:
-- Derive the answer only from observed evidence. For entity, date, number, and phrase answers, copy the exact concise wording from the evidence whenever possible. For yes/no and comparison questions, infer the concise answer ("yes" or "no") from the cited facts.
-- Prefer the exact concise answer wording from the evidence whenever possible; do not paraphrase, generalize, or shorten a multiword entity or noun phrase.
-- Use exactly "yes" or "no" for yes/no questions.
-- Do NOT include "The answer is ...", "Answer: ...", explanations, evidence, or full sentences inside finish[...].
-- Put evidence citations only on the Support line.
-
-For Support, cite ONLY sentence labels that were actually observed. Copy titles and sentence IDs exactly. If no observed sentence supports the answer, return Support: [].
-
-Examples of valid final answers:
-Action: finish[yes]
-Action: finish[no]
-Action: finish[London, England]
-Action: finish[Redmond, Washington]
-"""
-
-REACT_PROMPT_SYSTEM = REACT_SYSTEM_PROMPT
+""" + ANSWER_RULES

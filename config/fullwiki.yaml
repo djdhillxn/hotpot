@@ -21,12 +21,23 @@ retrieval_mode: "fullwiki"
 retriever: "hybrid"
 candidate_k: 50
 rrf_k: 60
-dense_query_device: "cpu"
-dense_nprobe: 32
+dense_query_device: "cuda"
+# "exact" searches every stored embedding on the GPU (8 GB in fp16, a few ms a query);
+# "ivfpq" searches the compressed dense.faiss index, probing dense_nprobe of its 4096
+# clusters (v1: 32, dense recall@20 66.0%; at 64 it was 70.0%).
+dense_search: "exact"
+dense_nprobe: 64
+
+# Both systems: answers of the wrong type for their question (yes/no or not) get one
+# fallback reader call over the full intros of the pages shown, and a copied page
+# title loses its disambiguator (agent/answer_checks.py). Runs report the answers from
+# before the checks, scored, as an ablation.
+answer_checks: true
 
 # Both systems: after answering, one more model call picks the supporting facts from
-# the full intros of every page shown (agent/citation.py). false keeps each system's
-# own citations; runs with the step also report those, scored, as an ablation.
+# the full intros of every page shown, plus pages named exactly by the answer or the
+# question (agent/citation.py). false keeps each system's own citations; runs with the
+# step also report those, scored, as an ablation.
 citation_step: true
 
 # Cross-encoder reranker shared by both systems

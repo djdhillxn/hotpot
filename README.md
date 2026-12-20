@@ -6,7 +6,7 @@ No LLM fine-tuning or post-training is used.
 
 ## Final Result
 
-Evaluated on all **7,405 HotpotQA FullWiki dev questions** (v1, August 2026; these runs predate the [citation step](#citation-step-both-systems), so each system's supporting facts are the ones it cited while answering):
+Evaluated on all **7,405 HotpotQA FullWiki dev questions** (v1, August 2026). These runs predate the December changes described below (exact dense search, [shared answer rules and answer checks](#answer-format-and-checks-both-systems), the [citation step](#citation-step-both-systems)), so each system's supporting facts are the ones it cited while answering. The December runs come from the [Colab notebook](#reproduce-on-colab).
 
 | Metric | Reranked RAG | ReAct | Gain |
 | :--- | ---: | ---: | ---: |
@@ -47,7 +47,7 @@ flowchart LR
 
     subgraph Shared["Shared retrieval stack"]
         BM25["Lucene BM25<br/>top 50"]
-        Dense["BGE dense + FAISS<br/>top 50"]
+        Dense["BGE dense, exact search<br/>top 50"]
         RRF["Reciprocal Rank Fusion<br/>k = 60"]
         Hydrate["Hydrate top 15"]
         PageCE["BGE page-level reranker<br/>15 query-page pairs"]
@@ -84,9 +84,11 @@ flowchart LR
     Tools -->|"next search"| BM25
     Tools -->|"lookup current page"| Current
 
-    Cite["Citation step<br/>one Qwen call picks the supporting<br/>sentences from all pages shown"]
-    OneShot -->|"answer"| Cite
-    Reason -->|"finish[...] or hop-budget synthesis"| Cite
+    Checks["Answer checks<br/>wrong answer type: one fallback<br/>reader call; drop title disambiguator"]
+    Cite["Citation step<br/>one Qwen call picks the supporting<br/>sentences from all pages shown<br/>and pages named in question or answer"]
+    OneShot -->|"answer"| Checks
+    Reason -->|"finish[...], or the fallback<br/>reader at the step budget"| Checks
+    Checks --> Cite
     Cite --> Output["Answer + supporting facts"]
     Output --> Eval["HotpotQA answer / support / joint EM & F1"]
 ```
@@ -96,7 +98,7 @@ The editable Mermaid source is also stored at [`docs/architecture.mmd`](docs/arc
 ### Shared retrieval stack
 
 1. **BM25:** Lucene/Pyserini retrieves top 50 candidates.
-2. **Dense:** `BAAI/bge-base-en-v1.5` + FAISS retrieves top 50 candidates.
+2. **Dense:** `BAAI/bge-base-en-v1.5` retrieves top 50 candidates by exact inner-product search over all 5.2M stored embeddings on the GPU (`dense_search: exact`). The FAISS IVF-PQ index that v1 searched at nprobe 32 is still built, now probed at 64, as `dense_search: ivfpq`; in v1's retrieval check its dense recall@20 was 66.0% at nprobe 32 and 70.0% at 64.
 3. **Fusion:** reciprocal-rank fusion with `rrf_k=60`.
 4. **Hydration:** top 15 fused Wikipedia intro documents are loaded with original HotpotQA sentence IDs.
 5. **Page reranking:** `BAAI/bge-reranker-base` scores one full-intro query/page pair for each of the 15 pages.
@@ -132,11 +134,26 @@ Important invariants:
 - `lookup[...]` always searches the current page selected by the latest search.
 - Sentence scores select evidence snippets but do not feed back into page ranking.
 - All original HotpotQA sentence IDs are preserved.
-- Maximum tool budget is 7 actions; a final synthesis call prevents empty termination at the budget.
+- Maximum tool budget is 7 actions; a run that uses it up without finishing is answered by the fallback reader (below).
+
+### Answer format and checks (both systems)
+
+Both systems share one set of answer rules (`ANSWER_RULES` in `agent/prompt.py`): the shortest exact span from the evidence, no qualifier the question does not ask for, and "yes"/"no" only for yes/no questions. v1's rules told both systems to answer comparison questions with yes or no, though about half of them (725 of 1,487) ask to choose between options joined by "or". v1's ReAct examples ended in "London, England" and "Redmond, Washington", and ReAct then added a comma qualifier to an answer whose gold was the bare name 113 times, against 11 times for the baseline.
+
+Each answer then passes two checks (`agent/answer_checks.py`):
+
+- **Answer type.** A question that starts with an auxiliary verb ("Is ...", "Did ...") and names no options joined by "or" is a yes/no question. A yes/no question needs a yes/no answer, and any other question must not get one. On v1's dev runs these rules held for 97.4% and 99.8% of gold answers. ReAct broke them 391 times and the baseline 103 times, nearly always with a yes or no to a question that was not yes/no; those answers scored 2.8% and 13.6% EM. An answer that fails gets one fallback reader call: up to three sentences of reasoning over the full intros of every page the system was shown, then the answer.
+- **Title disambiguators.** An answer copied from a page title loses the title's disambiguator: "Tea Moderna (magazine)" becomes "Tea Moderna". On v1's runs this turns 12 of ReAct's answers and 5 of the baseline's into exact matches, and breaks none.
+
+The fallback reader also answers every ReAct run that uses up its 7-step budget without finishing, whatever the setting. These were 14% of v1's ReAct runs, answered at 24.6 EM by a forced synthesis from the bounded evidence memory. Backing off from the agent to a reader at the budget follows the ReAct paper (Yao et al., 2023).
+
+`answer_checks: true` in `config/fullwiki.yaml` turns the checks on for both systems, and `compare_results.py` refuses to pair a run that has them with one that does not. Each run also scores the answers from before the checks, so every run reports what the checks changed.
 
 ### Citation step (both systems)
 
 Once a system has answered, one more Qwen call picks the supporting facts (`agent/citation.py`). It sees the question, the answer, and the full intro of every page the system was shown, as numbered sentences grouped by page. It replies with sentence numbers as JSON, which code maps back to `[title, sentence_id]`. The prompt asks for exactly two pages, one sentence each unless a fact spans two, and gives one bridge and one comparison example. If the reply holds no usable number, the system's own citations stand.
+
+Up to four more pages join the candidates when the answer or a multi-word name in the question is exactly a page title, found through the index's title map, even if the system never opened them: for "Were Scott Derrickson and Ed Wood of the same nationality?", the pages "Scott Derrickson" and "Ed Wood". On v1's runs, this raises the share of questions whose two gold pages both reach the citation step from 65.3% to 71.5% for ReAct and from 57.8% to 64.4% for the baseline.
 
 Why: every HotpotQA question has exactly two gold pages, yet in v1 both systems cited a single page for about two thirds of questions. ReAct reached 14.9 supporting-fact EM even though all gold sentences had been shown to it for 63.7% of questions. Choosing evidence after the answer is known, with the answer as input, follows Quark (Groeneveld et al., EMNLP 2020); the original HotpotQA baseline also predicts supporting facts with a separate layer.
 
@@ -164,11 +181,12 @@ The project preserves the source sentence segmentation and 0-based sentence IDs 
 The final index contains approximately **5.23 million** Wikipedia intro documents:
 
 - Lucene BM25 through Pyserini/Anserini;
-- BGE dense embeddings (`BAAI/bge-base-en-v1.5`, 768-D);
-- FAISS IVF-PQ (`IVF4096,PQ96x8`, `nprobe=32`);
+- BGE dense embeddings (`BAAI/bge-base-en-v1.5`, 768-D), all stored in fp16 (`dense_embeddings.npy`, 8 GB) for exact search;
+- FAISS IVF-PQ (`IVF4096,PQ96x8`, `nprobe=64`; v1 used 32);
+- a title map (`title_to_doc_id.json`) for exact-title page lookups, which v1's index lacked;
 - reciprocal-rank fusion over sparse and dense rankings.
 
-Dense corpus encoding is performed once during index construction. Benchmark-time dense query encoding runs on CPU so the L4 can be shared by vLLM and the page/sentence cross-encoder.
+Dense corpus encoding is performed once during index construction. v1 encoded queries on the CPU so that its L4 could hold vLLM and the cross-encoder; on an A100 80 GB, query encoding and exact dense search run on the GPU next to vLLM.
 
 ---
 
@@ -211,7 +229,7 @@ python eval/compare_results.py \
   --publish-dir docs/results
 ```
 
-The script first performs strict comparability checks. It refuses to generate a report if the two runs disagree on question IDs, question/gold content, dataset, model, concurrency, corpus hash, BM25/dense corpus size, hybrid retrieval parameters, page-reranker configuration, or use of the citation step.
+The script first performs strict comparability checks. It refuses to generate a report if the two runs disagree on question IDs, question/gold content, dataset, model, concurrency, corpus hash, BM25/dense corpus size, hybrid retrieval parameters, dense search method, page-reranker configuration, or use of the answer checks or the citation step.
 
 It then generates:
 
@@ -269,20 +287,27 @@ To update an existing environment after `requirements.txt` changes: `conda env u
 
 ### GPU server: FullWiki retrieval and vLLM
 
-FullWiki runs need the retrieval stack (Pyserini with Java 21, sentence-transformers with PyTorch, FAISS), the indexes (tens of GB) and a vLLM server. On the GPU machine, add them to the same environment:
+FullWiki runs need the retrieval stack (Pyserini with Java 21, sentence-transformers with PyTorch, FAISS), the indexes (tens of GB) and a vLLM server. On the GPU machine, add the retrieval stack to the `hotpot` environment:
 
 ```bash
 conda env create -f environment.yml
 conda activate hotpot
 conda install -c conda-forge openjdk=21 libstdcxx-ng sysroot_linux-64
 pip install -r requirements-fullwiki.txt
-pip install "vllm>=0.6.0"
 export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
 ```
 
-## End-to-End Reproduction on GCE L4
+vLLM pins its own PyTorch, so give it a separate environment, for example `python -m venv ~/vllm-env && ~/vllm-env/bin/pip install vllm`.
 
-Target used for the final experiment: NVIDIA L4 (24 GB), 32 GB system RAM, Ubuntu 22.04.
+## Reproduce on Colab
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/djdhillxn/hotpot/blob/main/notebooks/hotpot_colab.ipynb)
+
+[`notebooks/hotpot_colab.ipynb`](notebooks/hotpot_colab.ipynb) runs the whole experiment on a Colab A100 80 GB with High-RAM. It installs Java 21 and the two environments (`scripts/colab.sh setup`), builds the indexes once and keeps a copy on Google Drive, serves Qwen2.5-7B-Instruct with vLLM, checks retrieval, then runs and compares both systems. The notebook only calls repository code: to change the experiment, change the repository and pull. Results are copied to Drive every 10 minutes, and after a disconnect, rerunning the cells resumes each run. Optional sections rerun the code from before the December changes as a reference, re-cite the v1 runs, and write test-split predictions for the leaderboard.
+
+## Reproduce on your own GPU machine
+
+v1 ran on an NVIDIA L4 (24 GB) with 32 GB of system RAM; the December runs use a Colab A100 80 GB.
 
 ### 1. Environment
 
@@ -294,7 +319,7 @@ Set up the GPU server as described under [Setup](#gpu-server-fullwiki-retrieval-
 python retrieval/build_fullwiki_index.py
 ```
 
-The build verifies the official archive checksum, preserves sentence IDs, builds Lucene BM25 and FAISS dense indexes, and writes `indexes/fullwiki/manifest.json`.
+The build verifies the official archive checksum, preserves sentence IDs, builds the Lucene BM25 and FAISS dense indexes, stores every dense embedding for exact search, writes the title map, and writes `indexes/fullwiki/manifest.json`.
 
 Optional hyperlink-graph infrastructure remains available for separate experiments:
 
@@ -310,20 +335,21 @@ python tools/build_hyperlink_graph.py --output-dir indexes/fullwiki
 python retrieval/evaluate_retrieval.py \
   --source official_json \
   --modes bm25 dense hybrid \
-  --ks 1 5 10 15 20
+  --ks 1 5 10 15 20 \
+  --dense-search exact --dense-query-device cuda
 ```
 
 ### 4. Launch Qwen/vLLM
 
 ```bash
-LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH python -m vllm.entrypoints.openai.api_server \
-  --model Qwen/Qwen2.5-7B-Instruct \
-  --host 0.0.0.0 \
+~/vllm-env/bin/vllm serve Qwen/Qwen2.5-7B-Instruct \
   --port 8000 \
   --dtype bfloat16 \
-  --gpu-memory-utilization 0.85 \
-  --max-model-len 8192
+  --gpu-memory-utilization 0.70 \
+  --max-model-len 16384
 ```
+
+These are the A100 80 GB settings. Exact dense search keeps 8 GB of embeddings on the GPU, which does not fit next to vLLM on a 24 GB card: there, use v1's settings (`--gpu-memory-utilization 0.85 --max-model-len 8192`) and add `--set dense_search=ivfpq --set dense_query_device=cpu` to the runs below.
 
 ### 5. Tests
 
@@ -345,7 +371,7 @@ python eval/run_eval.py --system react --config config/fullwiki.yaml
 
 `config/fullwiki.yaml` holds every experiment setting (model, dataset, concurrency, retrieval and agent knobs); `.env` holds only machine-specific values such as the vLLM address and index paths (see `.env.example`). Override a setting for one run with `--set key=value`, for example `--set react_top_k=10`; unknown keys are rejected and the resolved settings are recorded in `run_manifest.json`.
 
-Each finished question is appended to `eval_results/<system>/trajectories.jsonl`. If a run is interrupted, rerun the same command with `--resume`; it skips saved questions and refuses to continue if any setting changed. Each run also reports cost per question (LLM calls, prompt and completion tokens, tool calls, reranker pairs; the citation step is one more LLM call) and throughput at the configured concurrency. With the citation step on, the summary adds a line scoring the same answers with the system's own citations.
+Each finished question is appended to `eval_results/<system>/trajectories.jsonl`. If a run is interrupted, rerun the same command with `--resume`; it skips saved questions and refuses to continue if any setting changed. Each run also reports cost per question (LLM calls, prompt and completion tokens, tool calls, reranker pairs; the citation step is one more LLM call, and so is each fallback reader call) and throughput at the configured concurrency. With the citation step on, the summary adds a line scoring the same answers with the system's own citations; with the answer checks on, a line scoring the answers from before the checks; for ReAct, a line on the runs that used up the step budget.
 
 ### 8. Final comparison and publication artifacts
 
@@ -382,7 +408,8 @@ The test split has no answers, so this run writes `official_predictions.json`, t
 - Hard generation stop sequences at `Observation:` to prevent the model from inventing tool outputs.
 - Robust action parser preserving parentheses inside `search[...]` / `lookup[...]` payloads.
 - Consecutive duplicate-search guard.
-- Forced final synthesis at the hop budget.
+- A fallback reader for ReAct runs that use up the step budget and for answers of the wrong type for their question.
+- Exact dense search over every stored embedding, instead of an approximate index.
 - Query-local page reranking instead of cross-query score accumulation.
 - Current-page navigation strictly separated from persistent evidence memory.
 - Sentence-level evidence memory with original HotpotQA sentence IDs.
@@ -400,6 +427,7 @@ The test split has no answers, so this run writes `official_predictions.json`, t
 ```text
 hotpot/
 ├── agent/
+│   ├── answer_checks.py        # answer checks and fallback reader, both systems
 │   ├── baseline_rag.py
 │   ├── citation.py             # citation step shared by both systems
 │   ├── engine.py
@@ -423,7 +451,11 @@ hotpot/
 │   └── run_eval.py             # both systems: --system react|baseline
 ├── docs/
 │   └── architecture.mmd
+├── notebooks/
+│   └── hotpot_colab.ipynb      # the full experiment on a Colab A100
 ├── portfolio/
+├── scripts/
+│   └── colab.sh                # Colab setup, vLLM, index copies on Drive
 ├── tests/
 ├── config/
 │   └── fullwiki.yaml

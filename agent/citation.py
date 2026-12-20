@@ -6,6 +6,11 @@ picks the evidence for that answer; code maps the numbers back to HotpotQA
 (title, sent_id) pairs. Predicting supporting facts after the answer, conditioned on
 it, follows Quark (Groeneveld et al., EMNLP 2020), and a dedicated supporting-fact
 predictor is also how the original HotpotQA baseline works.
+
+Pages whose title is exactly the answer or a multi-word name in the question ("Scott
+Derrickson", "Ed Wood") join the candidates even if the system never opened them. On
+v1's runs this raises the share of questions whose two gold pages both reach this step
+from 65.3% to 71.5% for ReAct and from 57.8% to 64.4% for the baseline.
 """
 
 import html
@@ -14,6 +19,16 @@ import re
 import time
 
 from agent.parser import parse_llm_usage
+
+MAX_ADDED_PAGES = 4  # pages found by exact title, on top of the pages the system was shown
+
+# Lower-case words allowed inside a capitalized name ("Pride and Prejudice", "Leonardo da Vinci").
+_NAME_CONNECTORS = frozenset("of the de du la le von van der del da di y for in on at upon to a an and &".split())
+# A capitalized first word that starts the question rather than a name.
+_QUESTION_OPENERS = frozenset(
+    "is are was were am do does did can could has have had will would shall should may might must "
+    "which what who whom whose when where why how in on at the a an for of from by with name".split()
+)
 
 CITATION_PROMPT = """You choose the supporting evidence for the answer to a multi-hop question. You get the question, its answer, and numbered sentences from the Wikipedia pages that were read while answering it.
 
@@ -112,28 +127,100 @@ def cite_supporting_facts(question, answer, pages, llm):
     }
 
 
+def shown_pages(state, toolset):
+    """Every page whose sentences the system was shown, in first-seen order, as
+    (title, full intro) pairs; empty when the toolset cannot return full pages."""
+    page_sentences = getattr(toolset, "page_sentences", None)
+    if page_sentences is None:
+        return []
+    titles = dict.fromkeys(fact[0] for fact in state.get("observed_supporting_facts") or [])
+    pages = [(title, page_sentences(title)) for title in titles]
+    return [(title, sentences) for title, sentences in pages if sentences]
+
+
+def title_candidates(question, answer):
+    """Strings that may be a page's exact title: the answer, then quoted and
+    capitalized phrases of the question ("Scott Derrickson and Ed Wood" also yields
+    "Scott Derrickson" and "Ed Wood", but "Kiss and Tell" stays whole).
+
+    On v1's dev runs, numbers, yes/no answers and unquoted one-word names from the
+    question almost never named a missing gold page, so they are left out.
+    """
+    answer = str(answer or "").strip()
+    found = [answer] if answer.lower() not in {"yes", "no"} else []
+    found += [a or b for a, b in re.findall(r'"([^"]{2,80})"|“([^”]{2,80})”', question)]
+    runs, run = [], []
+    for position, token in enumerate(re.findall(r"[A-Za-z0-9][\w'’.\-]*|&", question)):
+        word = token.rstrip(".,")
+        if position == 0 and word.lower() in _QUESTION_OPENERS:
+            word = word.lower()
+        if word[:1].isdigit() and run and run[-1].lower() in _NAME_CONNECTORS:
+            runs.append(run)  # "released in 2003": the year starts a new run
+            run = [word]
+        elif word[:1].isupper() or word[:1].isdigit():  # "Apollo 11", "2003 Cricket World Cup"
+            run.append(word)
+        elif run and word.lower() in _NAME_CONNECTORS:
+            run.append(word)
+        elif run:
+            runs.append(run)
+            run = []
+    runs.append(run)
+    for run in runs:
+        while run and run[-1].lower() in _NAME_CONNECTORS:
+            run = run[:-1]
+        if len(run) < 2:
+            continue
+        name = " ".join(run)
+        found.append(name)
+        parts = name.split(" and ")
+        if len(parts) > 1 and all(len(part.split()) >= 2 for part in parts):
+            found += parts
+    names = {}
+    for name in found:
+        name = re.sub(r"(?:'s|’s)$", "", name.strip()).strip(" ,.")
+        if len(name) >= 2 and not name.replace(" ", "").isdigit():
+            names.setdefault(name.lower(), name)
+    return list(names.values())
+
+
+def add_title_pages(pages, toolset, question, answer, limit=MAX_ADDED_PAGES):
+    """Add up to `limit` pages whose exact title is the answer or a name in the question."""
+    find_page = getattr(toolset, "find_page", None)
+    if find_page is None:
+        return pages, []
+    have = {str(title).lower() for title, _ in pages}
+    added = []
+    for name in title_candidates(question, answer):
+        if len(added) >= limit:
+            break
+        page = find_page(name)
+        if page and page["sentences"] and page["title"].lower() not in have:
+            have.add(page["title"].lower())
+            added.append((page["title"], page["sentences"]))
+    return pages + added, [title for title, _ in added]
+
+
 def add_citation_step(state, llm, toolset):
     """Re-cite a finished run's answer with the citation step.
 
     The candidates are the pages whose sentences the system was shown, in the order it
-    first saw them, each with its full intro from toolset.page_sentences(title); those
-    sentences join observed_supporting_facts, since this call shows them. The system's
-    own citations move to state["agent_supporting_facts"]; the step's choice becomes
-    predicted_supporting_facts unless it returns nothing usable, in which case the
-    system's own citations stand. Skipped when there is no answer or the toolset cannot
-    return full pages (live Wikipedia).
+    first saw them, each with its full intro from toolset.page_sentences(title), plus up
+    to MAX_ADDED_PAGES pages named exactly by the answer or the question (when the toolset
+    can find pages by title). Those sentences join observed_supporting_facts, since this
+    call shows them. The system's own citations move to state["agent_supporting_facts"];
+    the step's choice becomes predicted_supporting_facts unless it returns nothing usable,
+    in which case the system's own citations stand. Skipped when there is no answer or the
+    toolset cannot return full pages (live Wikipedia).
     """
-    page_sentences = getattr(toolset, "page_sentences", None)
     answer = state.get("final_answer")
-    titles = list(dict.fromkeys(fact[0] for fact in state.get("observed_supporting_facts") or []))
-    if page_sentences is None or not answer or not titles:
+    if getattr(toolset, "page_sentences", None) is None or not answer:
         return state
-    pages = [(title, page_sentences(title)) for title in titles]
-    pages = [(title, sentences) for title, sentences in pages if sentences]
+    pages, added = add_title_pages(shown_pages(state, toolset), toolset, state["question"], answer)
     if not pages:
         return state
 
     citation = cite_supporting_facts(state["question"], answer, pages, llm)
+    citation["added_pages"] = added
     observed = list(state.get("observed_supporting_facts") or [])
     state["observed_supporting_facts"] = observed + [
         fact for fact in citation.pop("shown_facts") if fact not in observed

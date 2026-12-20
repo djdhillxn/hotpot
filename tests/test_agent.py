@@ -216,10 +216,10 @@ def test_react_agent_end_to_end_with_supporting_facts():
     assert final_state["steps"][0]["retrieval"]["title"] == "Scott Derrickson"
 
 
-def test_react_agent_forces_synthesis_at_hop_budget_with_support():
+def test_react_agent_hands_the_question_to_the_reader_when_the_step_budget_runs_out():
     fake_responses = [
         "Thought: I need to search for Scott Derrickson.\nAction: search[Scott Derrickson]",
-        'Action: finish[American]\nSupport: [["Scott Derrickson", 0]]',
+        "Derrickson is described as an American filmmaker.\nAnswer: American",
     ]
     fake_llm = FakeListChatModel(responses=fake_responses)
 
@@ -237,9 +237,11 @@ def test_react_agent_forces_synthesis_at_hop_budget_with_support():
 
     assert final_state["step_count"] == 1
     assert final_state["final_answer"] == "American"
-    assert final_state["predicted_supporting_facts"] == [["Scott Derrickson", 0]]
+    assert final_state["answered_by_reader"] is True
+    assert final_state["predicted_supporting_facts"] == []  # the reader cites nothing
     assert final_state["steps"][-1]["action_type"] == "finish"
     assert final_state["steps"][-1]["action"] == "finish[American]"
+    assert "llm_latency_seconds" in final_state["steps"][-1]  # counted as an LLM call
     assert len(final_state["steps"]) == 2
 
 
@@ -321,7 +323,7 @@ def test_react_allows_repeated_lookup_to_advance_current_page_matches():
         question="What is the answer?",
         llm=fake_llm,
         toolset=toolset,
-        max_hops=3,
+        max_hops=4,
     )
 
     assert toolset.lookup_calls == 2

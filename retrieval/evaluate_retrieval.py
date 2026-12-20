@@ -37,6 +37,8 @@ def main():
     parser.add_argument("--index-dir", default=FULLWIKI_INDEX_DIR)
     parser.add_argument("--modes", nargs="+", choices=["bm25", "dense", "hybrid"], default=["bm25", "dense", "hybrid"])
     parser.add_argument("--ks", nargs="+", type=int, default=[1, 5, 10, 20])
+    parser.add_argument("--dense-search", choices=["ivfpq", "exact"], default="ivfpq",
+                        help="IVF-PQ index (dense.faiss) or exact search over the stored embeddings")
     parser.add_argument("--nprobe", type=int, default=None, help="Dense IVF probes (default: the nprobe stored in the index manifest)")
     parser.add_argument("--candidate-k", type=int, default=FULLWIKI_SEARCH_CANDIDATES, help="Candidates per retriever fused by RRF")
     parser.add_argument("--rrf-k", type=int, default=FULLWIKI_RRF_K, help="Reciprocal Rank Fusion smoothing constant")
@@ -51,6 +53,7 @@ def main():
         dense_index_path=os.path.join(args.index_dir, "dense.faiss"),
         manifest_path=os.path.join(args.index_dir, "manifest.json"),
         mode="hybrid" if any(mode in {"dense", "hybrid"} for mode in args.modes) else "bm25",
+        dense_search=args.dense_search,
         dense_nprobe=args.nprobe,
         candidate_k=args.candidate_k,
         rrf_k=args.rrf_k,

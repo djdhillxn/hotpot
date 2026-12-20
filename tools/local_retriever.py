@@ -20,6 +20,11 @@ class LocalHotpotRetriever:
         page = self.corpus.get(str(title).lower())
         return list(page["sentences"]) if page else None
 
+    def find_page(self, title):
+        """The context page whose title is exactly `title` (any case), or None."""
+        page = self.corpus.get(str(title).strip().lower())
+        return {"title": page["title"], "sentences": list(page["sentences"])} if page else None
+
     def load_context(self, paragraphs):
         self.corpus.clear()
         if not paragraphs:
