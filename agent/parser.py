@@ -175,3 +175,16 @@ def parse_react_output(llm_output):
         "invalid",
         "Invalid action format. Follow Action: search[entity], lookup[keyword], or finish[answer].",
     )
+
+
+def parse_llm_usage(response):
+    """Token counts reported by the inference server for one chat call.
+
+    LangChain exposes the OpenAI-style usage block as ``usage_metadata``; when the
+    server or a test model reports nothing, both counts are None (unknown, not zero).
+    """
+    usage = getattr(response, "usage_metadata", None) or {}
+    return {
+        "prompt_tokens": usage.get("input_tokens"),
+        "completion_tokens": usage.get("output_tokens"),
+    }

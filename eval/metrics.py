@@ -161,6 +161,57 @@ def evaluate_prediction(
     }
 
 
+# Official evaluator metric names -> per-record fields written by evaluate_prediction().
+OFFICIAL_METRIC_FIELDS = {
+    "em": "exact_match",
+    "f1": "f1",
+    "prec": "precision",
+    "recall": "recall",
+    "sp_em": "sp_em",
+    "sp_f1": "sp_f1",
+    "sp_prec": "sp_precision",
+    "sp_recall": "sp_recall",
+    "joint_em": "joint_em",
+    "joint_f1": "joint_f1",
+    "joint_prec": "joint_precision",
+    "joint_recall": "joint_recall",
+}
+
+
+def official_metric_means(records):
+    """Means of per-record metrics, keyed like the official evaluator's output."""
+    n = len(records)
+    return {
+        key: (sum(float(record[field]) for record in records) / n if n else 0.0)
+        for key, field in OFFICIAL_METRIC_FIELDS.items()
+    }
+
+
+def run_official_evaluator(prediction_path, gold_path):
+    """Score official-format files with the unmodified HotpotQA script, eval/hotpot_evaluate_v1.py.
+
+    The script prints its metrics dict rather than returning it, so this captures and
+    parses that output. It imports ujson (in requirements.txt); if ujson is missing, the
+    standard json module stands in, which parses these files identically.
+    """
+    import ast
+    import contextlib
+    import io
+    import json
+    import sys
+
+    try:
+        import ujson  # noqa: F401
+    except ImportError:
+        sys.modules["ujson"] = json
+    from eval import hotpot_evaluate_v1
+
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        hotpot_evaluate_v1.eval(prediction_path, gold_path)
+    return ast.literal_eval(output.getvalue().strip().splitlines()[-1])
+
+
 def compute_metrics_by_type(records):
     """Computes full HotpotQA metrics overall and segmented by question type ('bridge' vs 'comparison')."""
     groups = {

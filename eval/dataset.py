@@ -1,6 +1,5 @@
-import json
 import requests
-from config import HOTPOT_DEV_URL
+from config import HOTPOT_DATA_URLS
 
 SAMPLE_HOTPOT_QUESTIONS = [
     {
@@ -134,44 +133,48 @@ def normalize_hf_item(item, idx):
     }
 
 
-def load_hotpot_dataset(num_samples=None, source="sample"):
+def load_hotpot_dataset(num_samples=None, source="sample", split="validation"):
+    """Load HotpotQA FullWiki questions.
+
+    source="sample" returns the built-in smoke-test questions. "huggingface" and
+    "official_json" load the requested split, from HuggingFace first and then the
+    official JSON file. If neither works this raises instead of quietly evaluating
+    the sample questions. The test split has no answers or supporting facts.
+    """
     if source == "sample":
+        return list(SAMPLE_HOTPOT_QUESTIONS[:num_samples] if num_samples else SAMPLE_HOTPOT_QUESTIONS)
+    if source not in {"huggingface", "official_json"}:
+        raise ValueError(f"Unknown dataset source: {source!r}")
+    if split not in HOTPOT_DATA_URLS:
+        raise ValueError(f"Unknown HotpotQA split {split!r}; expected one of {sorted(HOTPOT_DATA_URLS)}")
+
+    errors = []
+    try:
+        print(f"Loading the HotpotQA FullWiki {split} split via HuggingFace ('hotpotqa/hotpot_qa')...")
+        from datasets import load_dataset
+        dataset = load_dataset("hotpotqa/hotpot_qa", "fullwiki", split=split)
+        samples = []
+        for i, item in enumerate(dataset):
+            if num_samples and i >= num_samples:
+                break
+            samples.append(normalize_hf_item(item, i))
+        print(f"Loaded {len(samples)} questions from HuggingFace.")
+        return samples
+    except Exception as exc:
+        errors.append(f"HuggingFace: {exc}")
+        print(f"Notice: HuggingFace load failed ({exc}). Trying the official JSON file...")
+
+    url = HOTPOT_DATA_URLS[split]
+    try:
+        print(f"Downloading the official HotpotQA {split} file from {url}...")
+        resp = requests.get(url, timeout=60)
+        resp.raise_for_status()
+        data = resp.json()
         if num_samples:
-            return SAMPLE_HOTPOT_QUESTIONS[:num_samples]
-        return SAMPLE_HOTPOT_QUESTIONS
+            data = data[:num_samples]
+        print(f"Loaded {len(data)} questions from the official HotpotQA JSON.")
+        return [normalize_hf_item(item, i) for i, item in enumerate(data)]
+    except Exception as exc:
+        errors.append(f"{url}: {exc}")
 
-    if source == "huggingface" or source == "official_json":
-        try:
-            print("Loading HotpotQA FullWiki validation dataset via HuggingFace ('hotpotqa/hotpot_qa')...")
-            from datasets import load_dataset
-            dataset = load_dataset("hotpotqa/hotpot_qa", "fullwiki", split="validation")
-            samples = []
-            for i, item in enumerate(dataset):
-                if num_samples and i >= num_samples:
-                    break
-                samples.append(normalize_hf_item(item, i))
-            print(f"Successfully loaded {len(samples)} questions from HuggingFace dataset ('hotpotqa/hotpot_qa').")
-            return samples
-        except Exception as e_hf:
-            print(f"Notice: HuggingFace load failed ({str(e_hf)}). Trying direct HTTP download...")
-
-        urls = [
-            HOTPOT_DEV_URL,
-            "http://curtis.ml.cmu.edu/datasets/hotpot/hotpot_dev_fullwiki_v1.json",
-            "https://nlp.stanford.edu/projects/hotpot/hotpot_dev_fullwiki_v1.json",
-        ]
-        for url in urls:
-            try:
-                print(f"Downloading official HotpotQA validation set from {url}...")
-                resp = requests.get(url, timeout=15)
-                resp.raise_for_status()
-                data = resp.json()
-                print(f"Successfully loaded {len(data)} questions from official HotpotQA JSON.")
-                if num_samples:
-                    data = data[:num_samples]
-                return [normalize_hf_item(item, i) for i, item in enumerate(data)]
-            except Exception as e:
-                print(f"Warning: Failed to fetch from {url} ({str(e)}). Trying next source...")
-
-    print("Falling back to sample questions.")
-    return SAMPLE_HOTPOT_QUESTIONS[:num_samples] if num_samples else SAMPLE_HOTPOT_QUESTIONS
+    raise RuntimeError(f"Could not load the HotpotQA {split} split. " + " | ".join(errors))

@@ -1,39 +1,46 @@
-let trajectories = [];
+// Local viewer for the quiz export (schema v1) written by export_quiz_data.py.
+// Loads quiz_data.json when present, otherwise the bundled sample.
+let examples = [];
 
 document.addEventListener("DOMContentLoaded", () => {
-  fetch("portfolio_trajectories.json")
-    .then((res) => res.json())
+  fetch("quiz_data.json")
+    .then((res) => (res.ok ? res.json() : Promise.reject(new Error(res.statusText))))
+    .catch(() => fetch("sample_quiz_data.json").then((res) => res.json()))
     .then((data) => {
-      trajectories = data;
+      examples = data.examples || [];
       renderSidebar();
-      if (trajectories.length > 0) {
+      if (examples.length > 0) {
         selectQuestion(0);
       }
     })
     .catch((err) => {
-      console.error("Could not load portfolio trajectories:", err);
+      console.error("Could not load quiz data:", err);
     });
 });
 
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
 function renderSidebar() {
   const listEl = document.getElementById("questionList");
-  listEl.innerHTML = "";
+  listEl.replaceChildren();
 
-  trajectories.forEach((item, index) => {
-    const li = document.createElement("li");
-    li.className = "question-item";
+  examples.forEach((item, index) => {
+    const li = el("li", "question-item");
     if (index === 0) li.classList.add("active");
 
-    const badgeClass = item.exact_match ? "badge-pass" : "badge-fail";
-    const badgeText = item.exact_match ? "EM Match" : "Partial";
-
-    li.innerHTML = `
-      <div><strong>${item.question}</strong></div>
-      <span class="badge ${badgeClass}">${badgeText}</span>
-    `;
+    const exact = item.scores && item.scores.answer_em;
+    const title = el("div");
+    title.appendChild(el("strong", "", item.question));
+    li.appendChild(title);
+    li.appendChild(el("span", `badge ${exact ? "badge-pass" : "badge-fail"}`, exact ? "EM Match" : "Miss"));
 
     li.addEventListener("click", () => {
-      document.querySelectorAll(".question-item").forEach((el) => el.classList.remove("active"));
+      document.querySelectorAll(".question-item").forEach((node) => node.classList.remove("active"));
       li.classList.add("active");
       selectQuestion(index);
     });
@@ -43,30 +50,40 @@ function renderSidebar() {
 }
 
 function selectQuestion(index) {
-  const q = trajectories[index];
+  const q = examples[index];
   if (!q) return;
 
-  document.getElementById("targetQuestion").innerText = q.question;
-  document.getElementById("predictedAnswer").innerText = q.predicted_answer;
-  document.getElementById("groundTruth").innerText = q.ground_truth;
-  document.getElementById("jointF1").innerText = q.joint_f1;
-  document.getElementById("totalSteps").innerText = q.step_count;
+  const jointF1 = q.scores ? q.scores.joint_f1 : null;
+  document.getElementById("targetQuestion").textContent = q.question;
+  document.getElementById("predictedAnswer").textContent = q.agent_answer;
+  document.getElementById("groundTruth").textContent = q.gold_answer;
+  document.getElementById("jointF1").textContent = jointF1 === null || jointF1 === undefined ? "-" : jointF1.toFixed(2);
+  document.getElementById("totalSteps").textContent = q.tool_steps;
 
   const stepsContainer = document.getElementById("stepsContainer");
-  stepsContainer.innerHTML = "";
+  stepsContainer.replaceChildren();
 
-  q.steps.forEach((s) => {
-    const stepEl = document.createElement("div");
-    stepEl.className = "step-card";
+  (q.steps || []).forEach((s) => {
+    const card = el("div", "step-card");
+    card.appendChild(el("div", "step-header", `Step ${s.n}: ${s.action}`));
 
-    let html = `<div class="step-header">Step ${s.step}: ${s.action}</div>`;
-    html += `<div class="thought-box"><strong>Thought:</strong> ${s.thought}</div>`;
-    html += `<div class="action-box"><strong>Action:</strong> ${s.action}</div>`;
+    const thought = el("div", "thought-box");
+    thought.appendChild(el("strong", "", "Thought: "));
+    thought.appendChild(document.createTextNode(s.thought));
+    card.appendChild(thought);
+
+    const action = el("div", "action-box");
+    action.appendChild(el("strong", "", "Action: "));
+    action.appendChild(document.createTextNode(s.action));
+    card.appendChild(action);
+
     if (s.observation) {
-      html += `<div class="obs-box"><strong>Observation:</strong><br>${s.observation}</div>`;
+      const obs = el("div", "obs-box");
+      obs.appendChild(el("strong", "", "Observation:"));
+      obs.appendChild(el("pre", "", s.observation));
+      card.appendChild(obs);
     }
 
-    stepEl.innerHTML = html;
-    stepsContainer.appendChild(stepEl);
+    stepsContainer.appendChild(card);
   });
 }

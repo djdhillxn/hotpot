@@ -1,6 +1,6 @@
 import time
 
-from agent.parser import parse_baseline_output
+from agent.parser import parse_baseline_output, parse_llm_usage
 from agent.state import create_initial_state
 from tools.wikipedia import WikipediaToolSet
 
@@ -95,6 +95,7 @@ def run_single_pass_rag(question, llm, toolset=None):
             "raw_model_output": response_text,
             "tool_latency_seconds": round(retrieval_latency, 6),
             "llm_latency_seconds": round(generation_latency, 6),
+            "llm_usage": parse_llm_usage(response),
             "observation": obs,
             "retrieval": retrieval,
         }

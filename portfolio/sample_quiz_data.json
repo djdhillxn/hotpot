@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "demo": false,
+  "source": {
+    "dataset": "HotpotQA",
+    "setting": "fullwiki",
+    "split": "validation",
+    "description": "Compact portfolio export from a HotpotQA evaluation run."
+  },
+  "metrics": {
+    "count": 3,
+    "answer_em": 100.0,
+    "answer_f1": null,
+    "supporting_fact_em": null,
+    "supporting_fact_f1": null,
+    "joint_em": null,
+    "joint_f1": 100.0
+  },
+  "examples": [
+    {
+      "id": "sample_1",
+      "question": "Were Scott Derrickson and Ed Wood born in the same state?",
+      "type": "unknown",
+      "level": "unknown",
+      "gold_answer": "no",
+      "agent_answer": "no",
+      "scores": {
+        "answer_em": true,
+        "answer_f1": null,
+        "supporting_fact_em": null,
+        "supporting_fact_f1": null,
+        "joint_em": null,
+        "joint_f1": 1.0
+      },
+      "tool_steps": 3,
+      "gold_supporting_facts": [],
+      "agent_supporting_facts": [],
+      "visited_pages": [
+        "Scott Derrickson",
+        "Ed Wood"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "thought": "I need to search for Scott Derrickson to find his birthplace.",
+          "action": "search[Scott Derrickson]",
+          "type": "search",
+          "observation": "Observation: Loaded [Scott Derrickson]: Scott Derrickson (born July 16, 1966) is an American filmmaker. He was born in Denver, Colorado."
+        },
+        {
+          "n": 2,
+          "thought": "Scott Derrickson was born in Denver, Colorado. Now I need to search for Ed Wood to find his birthplace.",
+          "action": "search[Ed Wood]",
+          "type": "search",
+          "observation": "Observation: Loaded [Ed Wood]: Edward Davis Wood Jr. (October 10, 1924 – December 10, 1978) was an American filmmaker. He was born in Poughkeepsie, New York."
+        },
+        {
+          "n": 3,
+          "thought": "Ed Wood was born in Poughkeepsie, New York. Scott Derrickson was born in Colorado, while Ed Wood was born in New York. They were born in different states.",
+          "action": "finish[no]",
+          "type": "finish",
+          "observation": ""
+        }
+      ]
+    },
+    {
+      "id": "sample_2",
+      "question": "What is the birth date of the lead singer of Radiohead?",
+      "type": "unknown",
+      "level": "unknown",
+      "gold_answer": "7 October 1968",
+      "agent_answer": "7 October 1968",
+      "scores": {
+        "answer_em": true,
+        "answer_f1": null,
+        "supporting_fact_em": null,
+        "supporting_fact_f1": null,
+        "joint_em": null,
+        "joint_f1": 1.0
+      },
+      "tool_steps": 3,
+      "gold_supporting_facts": [],
+      "agent_supporting_facts": [],
+      "visited_pages": [
+        "Radiohead",
+        "Thom Yorke"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "thought": "I need to search for Radiohead to identify the lead singer.",
+          "action": "search[Radiohead]",
+          "type": "search",
+          "observation": "Observation: Loaded [Radiohead]: Radiohead are an English rock band formed in Abingdon, Oxfordshire, in 1985. The band consists of Thom Yorke (lead vocals, guitar), Jonny Greenwood..."
+        },
+        {
+          "n": 2,
+          "thought": "Thom Yorke is the lead singer of Radiohead. Now I need to search for Thom Yorke to find his birth date.",
+          "action": "search[Thom Yorke]",
+          "type": "search",
+          "observation": "Observation: Loaded [Thom Yorke]: Thomas Edward Yorke (born 7 October 1968) is an English musician and main vocalist of the alternative rock band Radiohead."
+        },
+        {
+          "n": 3,
+          "thought": "Thom Yorke was born on 7 October 1968.",
+          "action": "finish[7 October 1968]",
+          "type": "finish",
+          "observation": ""
+        }
+      ]
+    },
+    {
+      "id": "sample_3_challenging",
+      "question": "Which film directed by Christopher Nolan features the song 'Non, je ne regrette rien'?",
+      "type": "unknown",
+      "level": "unknown",
+      "gold_answer": "Inception",
+      "agent_answer": "Inception",
+      "scores": {
+        "answer_em": true,
+        "answer_f1": null,
+        "supporting_fact_em": null,
+        "supporting_fact_f1": null,
+        "joint_em": null,
+        "joint_f1": 1.0
+      },
+      "tool_steps": 2,
+      "gold_supporting_facts": [],
+      "agent_supporting_facts": [],
+      "visited_pages": [
+        "Inception"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "thought": "I need to search for Christopher Nolan or the song 'Non, je ne regrette rien' to find the movie connection.",
+          "action": "search[Inception]",
+          "type": "search",
+          "observation": "Observation: Loaded [Inception]: Inception is a 2010 science fiction action film written and directed by Christopher Nolan. The song 'Non, je ne regrette rien' plays a crucial role as a countdown signal throughout the film."
+        },
+        {
+          "n": 2,
+          "thought": "The film directed by Christopher Nolan that features 'Non, je ne regrette rien' is Inception.",
+          "action": "finish[Inception]",
+          "type": "finish",
+          "observation": ""
+        }
+      ]
+    }
+  ]
+}

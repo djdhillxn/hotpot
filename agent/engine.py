@@ -4,7 +4,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import StateGraph, END
 
 from agent.prompt import REACT_SYSTEM_PROMPT, FORCED_SYNTHESIS_PROMPT_SYSTEM
-from agent.parser import parse_react_output, parse_supporting_facts, _canonical_answer_text
+from agent.parser import parse_llm_usage, parse_react_output, parse_supporting_facts, _canonical_answer_text
 from agent.state import create_initial_state
 from tools.wikipedia import WikipediaToolSet
 from config import MAX_AGENT_HOPS
@@ -96,6 +96,7 @@ def create_react_agent_graph(llm, toolset=None, max_hops=MAX_AGENT_HOPS):
             "invalid_supporting_facts": invalid_supporting_facts,
             "raw_model_output": response_text,
             "llm_latency_seconds": round(llm_latency, 6),
+            "llm_usage": parse_llm_usage(response),
             "observation": "",
         }
 
@@ -135,6 +136,7 @@ def create_react_agent_graph(llm, toolset=None, max_hops=MAX_AGENT_HOPS):
             and action_type == "search"
         )
 
+        tool_ran = False
         if is_repetition:
             observation = (
                 f"Observation: You previously executed this exact action '{last_step['action']}'. "
@@ -142,8 +144,10 @@ def create_react_agent_graph(llm, toolset=None, max_hops=MAX_AGENT_HOPS):
             )
         elif action_type == "search":
             observation = active_toolset.search(action_arg)
+            tool_ran = True
         elif action_type == "lookup":
             observation = active_toolset.lookup(action_arg)
+            tool_ran = True
         elif action_type == "invalid":
             observation = (
                 "Observation: Invalid action format. Use Action: search[query], "
@@ -159,7 +163,9 @@ def create_react_agent_graph(llm, toolset=None, max_hops=MAX_AGENT_HOPS):
         last_step_updated["observation"] = observation
         last_step_updated["tool_latency_seconds"] = round(tool_latency, 6)
 
-        retrieval = getattr(active_toolset, "last_result", None)
+        # Blocked repeats and invalid actions run no tool, so the toolset's
+        # last_result still describes the previous step and must not be logged again.
+        retrieval = getattr(active_toolset, "last_result", None) if tool_ran else None
         if retrieval is not None:
             last_step_updated["retrieval"] = retrieval
             if isinstance(retrieval, dict):
@@ -284,6 +290,7 @@ def create_react_agent_graph(llm, toolset=None, max_hops=MAX_AGENT_HOPS):
             "invalid_supporting_facts": invalid_supporting_facts,
             "raw_model_output": response_text,
             "llm_latency_seconds": round(llm_latency, 6),
+            "llm_usage": parse_llm_usage(response),
             "observation": "",
         }
 

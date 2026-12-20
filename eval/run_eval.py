@@ -1,3 +1,18 @@
+"""Evaluate the ReAct agent or the single-pass RAG baseline on HotpotQA.
+
+    python eval/run_eval.py --system react --config config/fullwiki.yaml
+    python eval/run_eval.py --system baseline --config config/fullwiki.yaml
+    python eval/run_eval.py --system react --mode offline --source sample   # smoke test, no indexes
+
+Settings resolve as code defaults < --config YAML < command-line overrides
+(--mode, --source, --concurrency, --set key=value). Each finished question is
+appended to <output-dir>/trajectories.jsonl, so an interrupted run continues with
+--resume. Once every question is done the run writes results.json, the official
+prediction and gold files (scored by the unmodified official evaluator),
+run_manifest.json and plots. With evaluation_split: test there are no gold labels,
+and official_predictions.json is the leaderboard submission file.
+"""
+
 import argparse
 import json
 import logging
@@ -7,41 +22,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
+import yaml
 from tqdm import tqdm
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from agent.engine import run_react_agent
-from config import (
-    FULLWIKI_INDEX_DIR,
-    FULLWIKI_RRF_K,
-    FULLWIKI_SEARCH_CANDIDATES,
-    GRAPH_CANDIDATE_QUOTA,
-    GRAPH_FOCUS_DOC_COUNT,
-    GRAPH_WEIGHT_ANCHOR_OVERLAP,
-    GRAPH_WEIGHT_OUTDEGREE_PENALTY,
-    GRAPH_WEIGHT_SOURCE_SENT_SCORE,
-    GRAPH_WEIGHT_TITLE_OVERLAP,
-    LLM_MODEL_NAME,
-    MAX_AGENT_HOPS,
-    OPENAI_API_BASE,
-    OPENAI_API_KEY,
-    REACT_LOCAL_RERANK_PAGE_COUNT,
-    REACT_MAX_EVIDENCE_CHARS,
-    REACT_MAX_EVIDENCE_SNIPPETS,
-    REACT_MAX_OBSERVATION_CHARS,
-    REACT_LOCAL_RERANKER_BATCH_SIZE,
-    REACT_LOCAL_RERANKER_DEVICE,
-    REACT_LOCAL_RERANKER_MAX_LENGTH,
-    REACT_LOCAL_RERANKER_MODEL,
-    REACT_SEARCH_TOP_K,
-    USE_GRAPH_EXPANSION,
-    load_eval_config,
-)
+import config
 from eval.artifacts import (
+    compact_step,
     context_diagnostics,
+    fact_pairs,
     observed_evidence_diagnostics,
-    save_portfolio_trajectories,
+    usage_from_steps,
     write_official_files,
     write_run_manifest,
 )
@@ -49,652 +41,633 @@ from eval.dataset import load_hotpot_dataset
 from eval.metrics import (
     compute_metrics_by_type,
     evaluate_prediction,
+    official_metric_means,
     print_segmented_report,
+    run_official_evaluator,
 )
 from eval.plot_results import generate_eval_plots_and_report
-from tools.local_retriever import LocalHotpotRetriever
-from tools.wikipedia import WikipediaToolSet
-from retrieval.fullwiki_retriever import FullWikiSearchBackend
 
 
-def setup_logger(output_dir):
+SYSTEMS = ("react", "baseline")
+RUNNER_NAMES = {"react": "react", "baseline": "single_pass_rag"}  # checked by compare_results.py
+RUN_LABELS = {"react": "ReAct Agent", "baseline": "Reranked Single-Pass RAG Baseline"}
+RECORDS_FILE = "trajectories.jsonl"
+TRACE_FIELDS = ("steps", "evidence_graph", "active_memory_snippets")  # kept out of results.json
+RESUMABLE_CHANGES = {"concurrency", "api_base", "index_dir"}  # may differ between sessions of one run
+
+DEFAULTS = {
+    "model_name": config.LLM_MODEL_NAME,
+    "api_base": config.OPENAI_API_BASE,
+    "dataset_source": "sample",
+    "evaluation_split": "validation",
+    "concurrency": 16,
+    "retrieval_mode": "offline",
+    "retriever": "hybrid",
+    "index_dir": config.FULLWIKI_INDEX_DIR,
+    "candidate_k": config.FULLWIKI_SEARCH_CANDIDATES,
+    "rrf_k": config.FULLWIKI_RRF_K,
+    "dense_query_device": config.DENSE_QUERY_DEVICE,
+    "dense_nprobe": None,  # None: use the nprobe stored in the index manifest
+    "local_reranker_model": config.REACT_LOCAL_RERANKER_MODEL,
+    "local_reranker_device": config.REACT_LOCAL_RERANKER_DEVICE,
+    "local_reranker_max_length": config.REACT_LOCAL_RERANKER_MAX_LENGTH,
+    "local_reranker_batch_size": config.REACT_LOCAL_RERANKER_BATCH_SIZE,
+    "baseline_rerank_top_k": config.BASELINE_RERANK_TOP_K,
+    "baseline_top_k": config.BASELINE_SEARCH_TOP_K,
+    "max_tool_steps": config.MAX_AGENT_HOPS,
+    "react_top_k": config.REACT_SEARCH_TOP_K,
+    "local_rerank_page_count": config.REACT_LOCAL_RERANK_PAGE_COUNT,
+    "max_evidence_snippets": config.REACT_MAX_EVIDENCE_SNIPPETS,
+    "max_evidence_chars": config.REACT_MAX_EVIDENCE_CHARS,
+    "max_observation_chars": config.REACT_MAX_OBSERVATION_CHARS,
+    "use_graph_expansion": config.USE_GRAPH_EXPANSION,
+    "graph_focus_doc_count": config.GRAPH_FOCUS_DOC_COUNT,
+    "graph_candidate_quota": config.GRAPH_CANDIDATE_QUOTA,
+    "graph_weight_source_sent_score": config.GRAPH_WEIGHT_SOURCE_SENT_SCORE,
+    "graph_weight_anchor_overlap": config.GRAPH_WEIGHT_ANCHOR_OVERLAP,
+    "graph_weight_title_overlap": config.GRAPH_WEIGHT_TITLE_OVERLAP,
+    "graph_weight_outdegree_penalty": config.GRAPH_WEIGHT_OUTDEGREE_PENALTY,
+}
+
+CHOICES = {
+    "retrieval_mode": {"offline", "fullwiki", "live"},
+    "retriever": {"bm25", "dense", "hybrid"},
+    "dataset_source": {"sample", "huggingface", "official_json"},
+    "evaluation_split": {"validation", "test"},
+}
+
+
+# ---------------------------------------------------------------- settings
+
+def _check(values, source):
+    unknown = sorted(set(values) - set(DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown setting(s) in {source}: {', '.join(unknown)}")
+    for key, value in values.items():
+        default = DEFAULTS[key]
+        if default is None:  # optional setting, such as dense_nprobe
+            continue
+        if isinstance(default, float):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        else:
+            ok = type(value) is type(default)
+        if not ok:
+            raise TypeError(f"{source}: {key} must be {type(default).__name__}, got {value!r}")
+    return values
+
+
+def resolve_settings(config_path=None, overrides=None):
+    """Code defaults < YAML file < overrides. Unknown keys and wrong types are errors."""
+    settings = dict(DEFAULTS)
+    if config_path:
+        settings.update(_check(config.load_eval_config(config_path), config_path))
+    settings.update(_check(overrides or {}, "command-line overrides"))
+    return settings
+
+
+def validate_settings(system, settings):
+    for key, allowed in CHOICES.items():
+        if settings[key] not in allowed:
+            raise ValueError(f"{key} must be one of {sorted(allowed)}, got {settings[key]!r}")
+    if settings["concurrency"] < 1:
+        raise ValueError("concurrency must be >= 1")
+    if system == "react":
+        if settings["react_top_k"] < 1:
+            raise ValueError("react_top_k must be >= 1")
+        if not 1 <= settings["local_rerank_page_count"] <= settings["react_top_k"]:
+            raise ValueError("local_rerank_page_count must be between 1 and react_top_k")
+        for key in ("max_evidence_snippets", "max_evidence_chars", "max_observation_chars"):
+            if settings[key] < 1:
+                raise ValueError(f"{key} must be >= 1")
+    else:
+        if settings["baseline_top_k"] < 1:
+            raise ValueError("baseline_top_k must be >= 1")
+        if settings["baseline_rerank_top_k"] < settings["baseline_top_k"]:
+            raise ValueError("baseline_rerank_top_k must be >= baseline_top_k")
+
+
+# ---------------------------------------------------------------- components
+
+def get_llm(settings):
+    import httpx
+    from langchain_openai import ChatOpenAI
+
+    return ChatOpenAI(
+        model_name=settings["model_name"],
+        temperature=0.0,
+        base_url=settings["api_base"],
+        api_key=config.OPENAI_API_KEY or "EMPTY",
+        http_client=httpx.Client(
+            limits=httpx.Limits(max_connections=250, max_keepalive_connections=150),
+            timeout=180.0,
+        ),
+        extra_body={"temperature": 0.0, "top_p": 1.0},
+    )
+
+
+def build_backend(settings):
+    if settings["retrieval_mode"] != "fullwiki":
+        return None
+    from retrieval.fullwiki_retriever import FullWikiSearchBackend
+
+    index_dir = settings["index_dir"]
+    return FullWikiSearchBackend(
+        bm25_index_dir=os.path.join(index_dir, "bm25"),
+        dense_index_path=os.path.join(index_dir, "dense.faiss"),
+        manifest_path=os.path.join(index_dir, "manifest.json"),
+        mode=settings["retriever"],
+        candidate_k=settings["candidate_k"],
+        rrf_k=settings["rrf_k"],
+        dense_query_device=settings["dense_query_device"],
+        dense_nprobe=settings["dense_nprobe"],
+        local_reranker_model=settings["local_reranker_model"],
+        local_reranker_device=settings["local_reranker_device"],
+        local_reranker_max_length=settings["local_reranker_max_length"],
+        local_reranker_batch_size=settings["local_reranker_batch_size"],
+    )
+
+
+def load_runner(system):
+    """Return run(question, llm, toolset, settings) -> final agent state."""
+    if system == "baseline":
+        from agent.baseline_rag import run_single_pass_rag
+
+        return lambda question, llm, toolset, settings: run_single_pass_rag(
+            question=question, llm=llm, toolset=toolset
+        )
+    from agent.engine import run_react_agent
+
+    return lambda question, llm, toolset, settings: run_react_agent(
+        question=question, llm=llm, toolset=toolset, max_hops=settings["max_tool_steps"]
+    )
+
+
+def make_toolset(system, settings, backend, sample):
+    mode = settings["retrieval_mode"]
+    if mode == "offline":
+        from tools.local_retriever import LocalHotpotRetriever
+
+        return LocalHotpotRetriever(context_paragraphs=sample.get("context", []))
+    if mode == "live":
+        from tools.wikipedia import WikipediaToolSet
+
+        return WikipediaToolSet()
+    if system == "baseline":
+        return backend.create_baseline_session(
+            rerank_top_k=settings["baseline_rerank_top_k"],
+            output_top_k=settings["baseline_top_k"],
+        )
+    return backend.create_session(
+        search_top_k=settings["react_top_k"],
+        local_rerank_page_count=settings["local_rerank_page_count"],
+        max_evidence_snippets=settings["max_evidence_snippets"],
+        max_evidence_chars=settings["max_evidence_chars"],
+        max_observation_chars=settings["max_observation_chars"],
+        duplicate_search_guard=True,
+        question=sample["question"],
+        use_graph_expansion=settings["use_graph_expansion"],
+        graph_focus_doc_count=settings["graph_focus_doc_count"],
+        graph_candidate_quota=settings["graph_candidate_quota"],
+        graph_weight_source_sent_score=settings["graph_weight_source_sent_score"],
+        graph_weight_anchor_overlap=settings["graph_weight_anchor_overlap"],
+        graph_weight_title_overlap=settings["graph_weight_title_overlap"],
+        graph_weight_outdegree_penalty=settings["graph_weight_outdegree_penalty"],
+    )
+
+
+# ---------------------------------------------------------------- one question
+
+def question_id(sample, idx):
+    return str(sample.get("id", f"sample_{idx}"))
+
+
+def build_record(sample, idx, state, latency, labeled, toolset=None, error=None):
+    """One saved line of trajectories.jsonl; results.json is these minus TRACE_FIELDS."""
+    state = state or {}
+    steps = state.get("steps") or []
+    record = {
+        "id": question_id(sample, idx),
+        "idx": idx,
+        "question": sample.get("question", ""),
+        "question_type": sample.get("type", "unknown"),
+        "difficulty_level": sample.get("level", "unknown"),
+        "pred_answer": state.get("final_answer") or "No Answer",
+        "predicted_supporting_facts": state.get("predicted_supporting_facts") or [],
+        "invalid_supporting_facts": state.get("invalid_supporting_facts") or [],
+        "observed_supporting_facts": state.get("observed_supporting_facts") or [],
+        "visited_pages": state.get("visited_pages") or [],
+        "step_count": state.get("step_count", 0),
+        "latency": round(latency, 3),
+        "usage": usage_from_steps(steps),
+        "failed": error is not None,
+        "error": None if error is None else str(error),
+        "timestamp": datetime.now().isoformat(),
+    }
+    record["invalid_supporting_fact_count"] = len(record["invalid_supporting_facts"])
+
+    if labeled:
+        gold_facts = sample.get("supporting_facts") or []
+        gold_titles = list(dict.fromkeys(
+            fact[0] for fact in gold_facts if isinstance(fact, (list, tuple)) and len(fact) == 2
+        ))
+        record.update(evaluate_prediction(
+            prediction=record["pred_answer"],
+            ground_truth=sample.get("answer", ""),
+            predicted_supporting_facts=record["predicted_supporting_facts"],
+            gold_supporting_facts=gold_facts,
+            visited_pages=record["visited_pages"],
+            gold_titles=gold_titles,
+            step_count=record["step_count"],
+        ))
+        record["gold_answer"] = sample.get("answer", "")
+        record["gold_supporting_facts"] = gold_facts
+        record.update(observed_evidence_diagnostics(
+            gold_facts, gold_titles, record["observed_supporting_facts"], record["visited_pages"]
+        ))
+        record.update(context_diagnostics(sample))
+
+    if toolset is not None and hasattr(toolset, "active_memory_snapshot"):
+        record["active_memory_snippets"] = fact_pairs(toolset.active_memory_snapshot())
+    record["evidence_graph"] = state.get("evidence_graph") or []
+    record["steps"] = [compact_step(step) for step in steps]
+    return record
+
+
+def run_question(sample, idx, system, settings, runner, llm, backend, labeled, logger):
+    started = time.perf_counter()
+    toolset = state = error = None
+    try:
+        toolset = make_toolset(system, settings, backend, sample)
+        state = runner(sample["question"], llm, toolset, settings)
+    except Exception as exc:
+        logger.exception(f"Question {idx} failed: {exc}")
+        error = exc
+    record = build_record(sample, idx, state, time.perf_counter() - started, labeled, toolset, error)
+
+    scores = ""
+    if labeled:
+        scores = (
+            f" | Gold: {record['gold_answer']!r} | EM: {record['exact_match']}"
+            f" | SP F1: {record['sp_f1']:.3f} | Joint F1: {record['joint_f1']:.3f}"
+        )
+    logger.info(
+        f"Question [{idx}]: {record['question']!r} | Pred: {record['pred_answer']!r}{scores}"
+        f" | Steps: {record['step_count']} | Latency: {record['latency']:.2f}s"
+    )
+    return record
+
+
+# ---------------------------------------------------------------- saved records
+
+def read_records(path):
+    """Records from a JSONL file. A line torn by a crash mid-write is skipped and counted."""
+    records, unreadable = [], 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                unreadable += 1
+    return records, unreadable
+
+
+def open_records(output_dir, system, settings, resume, overwrite):
+    """Prepare trajectories.jsonl and return the records an earlier session already saved."""
+    path = os.path.join(output_dir, RECORDS_FILE)
+    if overwrite or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        open(path, "w").close()
+        return []
+    if not resume:
+        raise SystemExit(
+            f"{path} already holds results. Pass --resume to continue that run, "
+            "or --overwrite to start over."
+        )
+
+    manifest_path = os.path.join(output_dir, "run_manifest.json")
+    previous = {}
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding="utf-8") as f:
+            previous = json.load(f)
+    if previous.get("system") != system or not isinstance(previous.get("settings"), dict):
+        raise SystemExit(f"Cannot resume: {manifest_path} does not describe a {system} run of this harness.")
+    changed = [
+        f"{key}: {previous['settings'].get(key)!r} -> {settings[key]!r}"
+        for key in DEFAULTS
+        if key not in RESUMABLE_CHANGES and previous["settings"].get(key) != settings[key]
+    ]
+    if changed:
+        raise SystemExit("Cannot resume with different settings: " + "; ".join(changed))
+
+    records, unreadable = read_records(path)
+    kept = {}
+    for record in records:
+        if not record.get("failed"):  # failed questions (e.g. the server went down) run again
+            kept.setdefault(record["id"], record)
+    retry = len({record["id"] for record in records} - set(kept))
+    records = list(kept.values())
+    # Rewrite without torn lines so new records never append onto a partial line.
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        for record in records:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    os.replace(path + ".tmp", path)
+    notes = [f"dropped {unreadable} unreadable line(s)"] * bool(unreadable)
+    notes += [f"retrying {retry} failed question(s)"] * bool(retry)
+    print(f"Resuming: {len(records)} questions already done" + "".join(f"; {n}" for n in notes) + ".")
+    return records
+
+
+# ---------------------------------------------------------------- summary
+
+def summarize_usage(records, session_questions, session_seconds):
+    n = len(records) or 1
+
+    def per_question(key):
+        values = [(record.get("usage") or {}).get(key) for record in records]
+        return None if None in values else round(sum(values) / n, 2)
+
+    return {
+        "llm_calls_per_question": per_question("llm_calls"),
+        "prompt_tokens_per_question": per_question("prompt_tokens"),
+        "completion_tokens_per_question": per_question("completion_tokens"),
+        "tool_calls_per_question": per_question("tool_calls"),
+        "reranker_pairs_per_question": per_question("reranker_pairs"),
+        "mean_latency_seconds": round(sum(record["latency"] for record in records) / n, 3),
+        "session_questions": session_questions,
+        "session_seconds": round(session_seconds, 3),
+        "questions_per_second": (
+            round(session_questions / session_seconds, 4) if session_seconds > 0 else None
+        ),
+    }
+
+
+def protocol_fields(system, settings):
+    """Protocol description that compare_results.py validates before pairing two runs."""
+    fullwiki = settings["retrieval_mode"] == "fullwiki"
+    if system == "baseline":
+        return {
+            "retrieval_calls_per_question": 1,
+            "generation_calls_per_question": 1,
+            "documents_per_search": settings["baseline_top_k"] if fullwiki else 1,
+            "documents_hydrated_for_page_reranking": settings["baseline_rerank_top_k"] if fullwiki else 1,
+            "documents_in_reader_context": settings["baseline_top_k"] if fullwiki else 1,
+            "retrieval_top_k": settings["baseline_rerank_top_k"] if fullwiki else 1,
+            "page_reranker_enabled": fullwiki,
+            "page_reranker_model": settings["local_reranker_model"] if fullwiki else None,
+            "sentence_reranker_enabled": False,
+            "exact_title_promotion": False,
+        }
+    return {
+        "max_hops": settings["max_tool_steps"],
+        "documents_per_search": settings["react_top_k"] if fullwiki else 1,
+        "retrieval_top_k": settings["react_top_k"] if fullwiki else 1,
+        "local_rerank_page_count": settings["local_rerank_page_count"] if fullwiki else None,
+        "max_working_evidence_snippets": settings["max_evidence_snippets"] if fullwiki else None,
+        "max_working_evidence_characters": settings["max_evidence_chars"] if fullwiki else None,
+        "working_evidence_policy": (
+            "lookup_protected_then_within_search_sentence_rank" if fullwiki else None
+        ),
+        "max_observation_characters": settings["max_observation_chars"] if fullwiki else None,
+        "duplicate_search_guard": fullwiki,
+        "exact_title_current_page_override": True,
+    }
+
+
+def print_summary(system, settings, records, usage, official):
+    def pct(key):
+        return sum(float(record[key]) for record in records) / len(records) * 100 if records else 0.0
+
+    lines = [f"\n=== {RUN_LABELS[system]} ({settings['model_name']}) on HotpotQA {settings['evaluation_split']} ==="]
+    if official is not None:
+        lines += [
+            "Official evaluator (eval/hotpot_evaluate_v1.py):",
+            f"  Answer EM {official['em'] * 100:.2f} | F1 {official['f1'] * 100:.2f}",
+            f"  Supporting facts EM {official['sp_em'] * 100:.2f} | F1 {official['sp_f1'] * 100:.2f}",
+            f"  Joint EM {official['joint_em'] * 100:.2f} | F1 {official['joint_f1'] * 100:.2f}",
+            "Diagnostics (not leaderboard metrics):",
+            f"  Observed gold SP recall {pct('observed_gold_supporting_fact_recall'):.1f}%"
+            f" | all gold SP observed {pct('all_gold_supporting_facts_observed'):.1f}%"
+            f" | HotpotQA-supplied context has all gold SP"
+            f" {pct('hotpot_supplied_context_has_all_gold_supporting_facts'):.1f}%",
+        ]
+
+    def show(value, digits=2):
+        return "n/a" if value is None else f"{value:,.{digits}f}"
+
+    lines += [
+        f"Questions: {len(records)} | failed: {sum(bool(r.get('failed')) for r in records)}",
+        f"Cost per question: {show(usage['llm_calls_per_question'])} LLM calls"
+        f" | {show(usage['prompt_tokens_per_question'], 0)} prompt + "
+        f"{show(usage['completion_tokens_per_question'], 0)} completion tokens"
+        f" | {show(usage['tool_calls_per_question'])} tool calls"
+        f" | {show(usage['reranker_pairs_per_question'], 1)} reranker pairs",
+        f"Throughput: {show(usage['questions_per_second'], 3)} questions/s at concurrency"
+        f" {settings['concurrency']} ({usage['session_questions']} questions in"
+        f" {usage['session_seconds']:.0f}s this session) | mean latency"
+        f" {usage['mean_latency_seconds']:.2f}s",
+    ]
+    print("\n".join(lines))
+
+
+# ---------------------------------------------------------------- run
+
+def run(system, settings, output_dir, num_samples=None, resume=False, overwrite=False):
+    validate_settings(system, settings)
     os.makedirs(output_dir, exist_ok=True)
-    log_file = os.path.join(output_dir, "run.log")
+    saved = open_records(output_dir, system, settings, resume, overwrite)
+    labeled = settings["evaluation_split"] != "test"
+    started_at = datetime.now().isoformat()
+    write_run_manifest(output_dir, {
+        "status": "running",
+        "system": system,
+        "runner": RUNNER_NAMES[system],
+        "started_at": started_at,
+        "settings": settings,
+    })
 
     logger = logging.getLogger("eval_runner")
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
+    handler = logging.FileHandler(os.path.join(output_dir, "run.log"), mode="a" if saved else "w")
+    handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s - %(message)s"))
+    logger.addHandler(handler)
 
-    file_handler = logging.FileHandler(log_file, mode="w")
-    formatter = logging.Formatter("[%(asctime)s] %(levelname)s - %(message)s")
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-
-    return logger, log_file
-
-
-def get_llm_model(model_name=LLM_MODEL_NAME, api_base=OPENAI_API_BASE, api_key=OPENAI_API_KEY):
-    from langchain_openai import ChatOpenAI
-    import httpx
-
-    http_client = httpx.Client(
-        limits=httpx.Limits(max_connections=250, max_keepalive_connections=150),
-        timeout=180.0,
+    print(
+        f"=== {RUN_LABELS[system]} | model {settings['model_name']} | retrieval "
+        f"{settings['retrieval_mode']} | data {settings['dataset_source']}/{settings['evaluation_split']} | "
+        f"samples {num_samples or 'all'} | concurrency {settings['concurrency']} | output {output_dir} ==="
     )
-
-    kwargs = {
-        "model_name": model_name,
-        "temperature": 0.0,
-        "base_url": api_base,
-        "api_key": api_key if api_key else "EMPTY",
-        "http_client": http_client,
-        "extra_body": {
-            "temperature": 0.0,
-            "top_p": 1.0,
-        },
-    }
-    return ChatOpenAI(**kwargs)
-
-
-def _sample_metadata(sample):
-    gold_supporting_facts = sample.get("supporting_facts", []) or []
-    gold_titles = list(dict.fromkeys(
-        fact[0]
-        for fact in gold_supporting_facts
-        if isinstance(fact, (list, tuple)) and len(fact) == 2
-    ))
-    return gold_supporting_facts, gold_titles, context_diagnostics(sample)
-
-
-
-def process_single_question(
-    sample, idx, total, mode, llm, max_hops, logger, fullwiki_backend=None,
-    search_top_k=REACT_SEARCH_TOP_K, local_rerank_page_count=REACT_LOCAL_RERANK_PAGE_COUNT,
-    max_evidence_snippets=REACT_MAX_EVIDENCE_SNIPPETS, max_evidence_chars=REACT_MAX_EVIDENCE_CHARS,
-    max_observation_chars=REACT_MAX_OBSERVATION_CHARS, use_graph_expansion=USE_GRAPH_EXPANSION,
-    graph_focus_doc_count=GRAPH_FOCUS_DOC_COUNT, graph_candidate_quota=GRAPH_CANDIDATE_QUOTA,
-    graph_w_src=GRAPH_WEIGHT_SOURCE_SENT_SCORE, graph_w_anchor=GRAPH_WEIGHT_ANCHOR_OVERLAP,
-    graph_w_title=GRAPH_WEIGHT_TITLE_OVERLAP, graph_w_out=GRAPH_WEIGHT_OUTDEGREE_PENALTY,
-):
-    question = sample["question"]
-    gold_answer = sample["answer"]
-    gold_supporting_facts, gold_titles, context_info = _sample_metadata(sample)
-
-    if mode == "offline":
-        toolset = LocalHotpotRetriever(context_paragraphs=sample.get("context", []))
-    elif mode == "fullwiki":
-        if fullwiki_backend is None:
-            raise RuntimeError("FullWiki backend was not initialized.")
-        toolset = fullwiki_backend.create_session(
-            search_top_k=search_top_k,
-            local_rerank_page_count=local_rerank_page_count,
-            max_evidence_snippets=max_evidence_snippets,
-            max_evidence_chars=max_evidence_chars,
-            max_observation_chars=max_observation_chars,
-            duplicate_search_guard=True,
-            question=question,
-            use_graph_expansion=use_graph_expansion,
-            graph_focus_doc_count=graph_focus_doc_count,
-            graph_candidate_quota=graph_candidate_quota,
-            graph_weight_source_sent_score=graph_w_src,
-            graph_weight_anchor_overlap=graph_w_anchor,
-            graph_weight_title_overlap=graph_w_title,
-            graph_weight_outdegree_penalty=graph_w_out,
-        )
-    else:
-        toolset = WikipediaToolSet()
-
-    t0 = time.time()
-    agent_state = run_react_agent(question=question, llm=llm, toolset=toolset, max_hops=max_hops)
-    latency = time.time() - t0
-
-    pred_answer = agent_state.get("final_answer") or "No Answer"
-    predicted_supporting_facts = agent_state.get("predicted_supporting_facts", []) or []
-    observed_supporting_facts = agent_state.get("observed_supporting_facts", []) or []
-    invalid_supporting_facts = agent_state.get("invalid_supporting_facts", []) or []
-    visited_pages = agent_state.get("visited_pages", [])
-    step_count = agent_state.get("step_count", 0)
-    active_memory_snippets = (
-        toolset.active_memory_snapshot() if hasattr(toolset, "active_memory_snapshot") else []
+    logger.info("Settings: %s", json.dumps(settings, sort_keys=True))
+    samples = load_hotpot_dataset(
+        num_samples=num_samples,
+        source=settings["dataset_source"],
+        split=settings["evaluation_split"],
     )
-    evidence_archive_count = (
-        toolset.evidence_archive_count if hasattr(toolset, "evidence_archive_count") else None
-    )
-    observed_info = observed_evidence_diagnostics(
-        gold_supporting_facts, gold_titles, observed_supporting_facts, visited_pages
-    )
+    done = {record["id"] for record in saved}
+    pending = [(idx, s) for idx, s in enumerate(samples, 1) if question_id(s, idx) not in done]
 
-    eval_metrics = evaluate_prediction(
-        prediction=pred_answer,
-        ground_truth=gold_answer,
-        predicted_supporting_facts=predicted_supporting_facts,
-        gold_supporting_facts=gold_supporting_facts,
-        visited_pages=visited_pages,
-        gold_titles=gold_titles,
-        step_count=step_count,
-    )
-    eval_metrics.update({
-        "id": str(sample.get("id", f"sample_{idx}")),
-        "idx": idx,
-        "question": question,
-        "question_type": sample.get("type", "unknown"),
-        "difficulty_level": sample.get("level", "unknown"),
-        "pred_answer": pred_answer,
-        "gold_answer": gold_answer,
-        "predicted_supporting_facts": predicted_supporting_facts,
-        "observed_supporting_facts": observed_supporting_facts,
-        "invalid_supporting_facts": invalid_supporting_facts,
-        "invalid_supporting_fact_count": len(invalid_supporting_facts),
-        "gold_supporting_facts": gold_supporting_facts,
-        "visited_pages": visited_pages,
-        "active_memory_snippets": active_memory_snippets,
-        "evidence_archive_count": evidence_archive_count,
-        "latency": round(latency, 3),
-        "timestamp": datetime.now().isoformat(),
-        **observed_info,
-        **context_info,
-    })
+    runner = load_runner(system)
+    llm = get_llm(settings)
+    backend = build_backend(settings)
+    work = (system, settings, runner, llm, backend, labeled, logger)
 
-    logger.info(
-        f"Question [{idx}/{total}]: '{question}' | Pred: '{pred_answer}' | Gold: '{gold_answer}' | "
-        f"EM: {eval_metrics['exact_match']} | SP F1: {eval_metrics['sp_f1']:.3f} | "
-        f"Joint F1: {eval_metrics['joint_f1']:.3f} | Steps: {step_count} | Latency: {latency:.2f}s"
-    )
+    records = list(saved)
+    em_sum = sum(float(r.get("exact_match", 0)) for r in records)
+    joint_f1_sum = sum(float(r.get("joint_f1", 0)) for r in records)
+    session_started = time.time()
+    with open(os.path.join(output_dir, RECORDS_FILE), "a", encoding="utf-8") as sink, tqdm(
+        total=len(samples), initial=len(samples) - len(pending), desc=RUN_LABELS[system],
+        unit="question", dynamic_ncols=True,
+    ) as pbar:
 
-    trajectory_entry = {
-        "id": eval_metrics["id"],
-        "idx": idx,
-        "timestamp": eval_metrics["timestamp"],
-        "question": question,
-        "question_type": eval_metrics["question_type"],
-        "difficulty_level": eval_metrics["difficulty_level"],
-        "ground_truth": gold_answer,
-        "predicted_answer": pred_answer,
-        "gold_supporting_facts": gold_supporting_facts,
-        "predicted_supporting_facts": predicted_supporting_facts,
-        "observed_supporting_facts": observed_supporting_facts,
-        "invalid_supporting_facts": invalid_supporting_facts,
-        "exact_match": eval_metrics["exact_match"],
-        "answer_f1": round(eval_metrics["f1"], 6),
-        "supporting_fact_em": eval_metrics["sp_em"],
-        "supporting_fact_f1": round(eval_metrics["sp_f1"], 6),
-        "joint_em": eval_metrics["joint_em"],
-        "joint_f1": round(eval_metrics["joint_f1"], 6),
-        "supporting_document_f1": round(eval_metrics["doc_f1"], 6),
-        "step_count": step_count,
-        "latency_seconds": round(latency, 3),
-        "visited_pages": visited_pages,
-        "active_memory_snippets": active_memory_snippets,
-        "evidence_archive_count": evidence_archive_count,
-        "observed_gold_document_recall": observed_info["observed_gold_document_recall"],
-        "observed_gold_supporting_fact_recall": observed_info["observed_gold_supporting_fact_recall"],
-        "all_gold_supporting_facts_observed": observed_info["all_gold_supporting_facts_observed"],
-        "hotpot_supplied_context_titles": context_info["hotpot_supplied_context_titles"],
-        "gold_titles_in_hotpot_supplied_context": context_info["gold_titles_in_hotpot_supplied_context"],
-        "hotpot_supplied_context_gold_document_recall": context_info["hotpot_supplied_context_gold_document_recall"],
-        "hotpot_supplied_context_gold_supporting_fact_recall": context_info["hotpot_supplied_context_gold_supporting_fact_recall"],
-        "hotpot_supplied_context_has_all_gold_supporting_facts": context_info["hotpot_supplied_context_has_all_gold_supporting_facts"],
-        "evidence_graph": agent_state.get("evidence_graph", []),
-        "steps": agent_state.get("steps", []),
-        "error": agent_state.get("error"),
-    }
-
-    return eval_metrics, trajectory_entry
-
-
-def build_failure_record(sample, idx, error):
-    gold_answer = sample.get("answer", "")
-    gold_supporting_facts, gold_titles, context_info = _sample_metadata(sample)
-    metrics = evaluate_prediction(
-        prediction="No Answer",
-        ground_truth=gold_answer,
-        predicted_supporting_facts=[],
-        gold_supporting_facts=gold_supporting_facts,
-        visited_pages=[],
-        gold_titles=gold_titles,
-        step_count=0,
-    )
-    timestamp = datetime.now().isoformat()
-    qid = str(sample.get("id", f"sample_{idx}"))
-    metrics.update({
-        "id": qid,
-        "idx": idx,
-        "question": sample.get("question", ""),
-        "question_type": sample.get("type", "unknown"),
-        "difficulty_level": sample.get("level", "unknown"),
-        "pred_answer": "No Answer",
-        "gold_answer": gold_answer,
-        "predicted_supporting_facts": [],
-        "observed_supporting_facts": [],
-        "invalid_supporting_facts": [],
-        "invalid_supporting_fact_count": 0,
-        "gold_supporting_facts": gold_supporting_facts,
-        "visited_pages": [],
-        "latency": 0.0,
-        "timestamp": timestamp,
-        "failed": True,
-        "error": str(error),
-        "observed_gold_document_recall": 0.0 if gold_titles else 1.0,
-        "observed_gold_supporting_fact_recall": 0.0 if gold_supporting_facts else 1.0,
-        "all_gold_supporting_facts_observed": not bool(gold_supporting_facts),
-        **context_info,
-    })
-    trajectory = {
-        "id": qid,
-        "idx": idx,
-        "timestamp": timestamp,
-        "question": sample.get("question", ""),
-        "question_type": sample.get("type", "unknown"),
-        "difficulty_level": sample.get("level", "unknown"),
-        "ground_truth": gold_answer,
-        "predicted_answer": "No Answer",
-        "gold_supporting_facts": gold_supporting_facts,
-        "predicted_supporting_facts": [],
-        "observed_supporting_facts": [],
-        "invalid_supporting_facts": [],
-        "exact_match": metrics["exact_match"],
-        "answer_f1": metrics["f1"],
-        "supporting_fact_em": metrics["sp_em"],
-        "supporting_fact_f1": metrics["sp_f1"],
-        "joint_em": metrics["joint_em"],
-        "joint_f1": metrics["joint_f1"],
-        "supporting_document_f1": metrics["doc_f1"],
-        "step_count": 0,
-        "latency_seconds": 0.0,
-        "visited_pages": [],
-        "observed_gold_document_recall": 0.0 if gold_titles else 1.0,
-        "observed_gold_supporting_fact_recall": 0.0 if gold_supporting_facts else 1.0,
-        "all_gold_supporting_facts_observed": not bool(gold_supporting_facts),
-        "hotpot_supplied_context_titles": context_info["hotpot_supplied_context_titles"],
-        "gold_titles_in_hotpot_supplied_context": context_info["gold_titles_in_hotpot_supplied_context"],
-        "hotpot_supplied_context_gold_document_recall": context_info["hotpot_supplied_context_gold_document_recall"],
-        "hotpot_supplied_context_gold_supporting_fact_recall": context_info["hotpot_supplied_context_gold_supporting_fact_recall"],
-        "hotpot_supplied_context_has_all_gold_supporting_facts": context_info["hotpot_supplied_context_has_all_gold_supporting_facts"],
-        "evidence_graph": [],
-        "steps": [],
-        "error": str(error),
-    }
-    return metrics, trajectory
-
-
-def run_benchmark(
-    num_samples=None,
-    mode="fullwiki",
-    model_name=LLM_MODEL_NAME,
-    source="sample",
-    api_base=OPENAI_API_BASE,
-    output_dir="eval_results/react",
-    concurrency=16,
-    max_hops=MAX_AGENT_HOPS,
-    retriever="hybrid",
-    candidate_k=FULLWIKI_SEARCH_CANDIDATES,
-    rrf_k=FULLWIKI_RRF_K,
-    index_dir=FULLWIKI_INDEX_DIR,
-    search_top_k=REACT_SEARCH_TOP_K,
-    local_rerank_page_count=REACT_LOCAL_RERANK_PAGE_COUNT,
-    max_evidence_snippets=REACT_MAX_EVIDENCE_SNIPPETS,
-    max_evidence_chars=REACT_MAX_EVIDENCE_CHARS,
-    max_observation_chars=REACT_MAX_OBSERVATION_CHARS,
-    use_graph_expansion=USE_GRAPH_EXPANSION,
-    graph_focus_doc_count=GRAPH_FOCUS_DOC_COUNT,
-    graph_candidate_quota=GRAPH_CANDIDATE_QUOTA,
-    graph_w_src=GRAPH_WEIGHT_SOURCE_SENT_SCORE,
-    graph_w_anchor=GRAPH_WEIGHT_ANCHOR_OVERLAP,
-    graph_w_title=GRAPH_WEIGHT_TITLE_OVERLAP,
-    graph_w_out=GRAPH_WEIGHT_OUTDEGREE_PENALTY,
-    reranker_model=None,
-    reranker_device=None,
-    reranker_max_length=None,
-    reranker_batch_size=None,
-):
-    reranker_model = reranker_model or REACT_LOCAL_RERANKER_MODEL
-    reranker_device = reranker_device or REACT_LOCAL_RERANKER_DEVICE
-    reranker_max_length = reranker_max_length or REACT_LOCAL_RERANKER_MAX_LENGTH
-    reranker_batch_size = reranker_batch_size or REACT_LOCAL_RERANKER_BATCH_SIZE
-
-    if concurrency < 1:
-        raise ValueError("concurrency must be >= 1")
-    if search_top_k < 1:
-        raise ValueError("search_top_k must be >= 1")
-    if local_rerank_page_count < 1 or local_rerank_page_count > search_top_k:
-        raise ValueError("local_rerank_page_count must be between 1 and search_top_k")
-    if max_evidence_snippets < 1:
-        raise ValueError("max_evidence_snippets must be >= 1")
-    if max_evidence_chars < 1:
-        raise ValueError("max_evidence_chars must be >= 1")
-    if max_observation_chars < 1:
-        raise ValueError("max_observation_chars must be >= 1")
-
-    logger, log_file = setup_logger(output_dir)
-    run_started_at = datetime.now().isoformat()
-
-    info_msg = (
-        f"=== ReAct Agent HotpotQA Benchmark ===\n"
-        f"Timestamp: {run_started_at}\n"
-        f"Model: {model_name}\n"
-        f"Inference Base URL: {api_base}\n"
-        f"Retrieval Mode: {mode.upper()}\n"
-        f"Dataset Source: {source}\n"
-        f"Samples Limit: {num_samples if num_samples else 'Full Set'}\n"
-        f"Concurrency Workers: {concurrency}\n"
-        f"Max Hops Limit: {max_hops}\n"
-        f"Retriever: {retriever if mode == 'fullwiki' else 'n/a'}\n"
-        f"Graph Expansion Enabled: {use_graph_expansion if mode == 'fullwiki' else 'n/a'}\n"
-        f"Graph Focus Doc Count: {graph_focus_doc_count if mode == 'fullwiki' and use_graph_expansion else 'n/a'}\n"
-        f"Graph Candidate Quota: {graph_candidate_quota if mode == 'fullwiki' and use_graph_expansion else 'n/a'}\n"
-        f"Documents hydrated per adaptive search: {search_top_k if mode == 'fullwiki' else 1}\n"
-        f"Pages sentence-reranked per search: {local_rerank_page_count if mode == 'fullwiki' else 'n/a'}\n"
-        f"Max active evidence snippets: {max_evidence_snippets if mode == 'fullwiki' else 'n/a'}\n"
-        f"Max active evidence characters: {max_evidence_chars if mode == 'fullwiki' else 'n/a'}\n"
-        f"Max characters per retrieval observation: {max_observation_chars if mode == 'fullwiki' else 'n/a'}\n"
-    )
-    if mode == "live":
-        info_msg += (
-            "NOTE: Official supporting-fact metrics are only benchmark-comparable when sentence IDs "
-            "come from HotpotQA-aligned context/corpus. Live Wikipedia mode is qualitative.\n"
-        )
-    print(info_msg)
-    logger.info(info_msg)
-
-    samples = load_hotpot_dataset(num_samples=num_samples, source=source)
-    llm = get_llm_model(model_name=model_name, api_base=api_base)
-    fullwiki_backend = None
-    if mode == "fullwiki":
-        fullwiki_backend = FullWikiSearchBackend(
-            bm25_index_dir=os.path.join(index_dir, "bm25"),
-            dense_index_path=os.path.join(index_dir, "dense.faiss"),
-            manifest_path=os.path.join(index_dir, "manifest.json"),
-            mode=retriever,
-            candidate_k=candidate_k,
-            rrf_k=rrf_k,
-            local_reranker_model=reranker_model,
-            local_reranker_device=reranker_device,
-            local_reranker_max_length=reranker_max_length,
-            local_reranker_batch_size=reranker_batch_size,
-        )
-
-    results = []
-    full_trajectories = []
-    total_start_time = time.time()
-    total = len(samples)
-
-    pbar = tqdm(total=total, desc="ReAct Agent Evaluation", unit="question", dynamic_ncols=True)
-
-    if concurrency <= 1:
-        for idx, sample in enumerate(samples, 1):
-            try:
-                eval_metrics, trajectory_entry = process_single_question(
-                    sample, idx, total, mode, llm, max_hops, logger, fullwiki_backend, search_top_k,
-                    local_rerank_page_count, max_evidence_snippets, max_evidence_chars,
-                    max_observation_chars, use_graph_expansion,
-                    graph_focus_doc_count, graph_candidate_quota, graph_w_src, graph_w_anchor,
-                    graph_w_title, graph_w_out
-                )
-            except Exception as exc:
-                logger.exception(f"Error processing question {idx}: {exc}")
-                eval_metrics, trajectory_entry = build_failure_record(sample, idx, exc)
-            results.append(eval_metrics)
-            full_trajectories.append(trajectory_entry)
-
-            current_em = sum(r["exact_match"] for r in results) / len(results)
-            current_joint_f1 = sum(r["joint_f1"] for r in results) / len(results)
-            pbar.set_postfix({
-                "EM": f"{current_em * 100:.1f}%",
-                "Joint_F1": f"{current_joint_f1 * 100:.1f}%",
-                "Steps": eval_metrics["step_count"],
-            })
+        def save(record):
+            nonlocal em_sum, joint_f1_sum
+            sink.write(json.dumps(record, ensure_ascii=False) + "\n")
+            sink.flush()
+            records.append(record)
             pbar.update(1)
-    else:
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            future_to_meta = {
-                executor.submit(
-                    process_single_question, sample, idx, total, mode, llm, max_hops, logger,
-                    fullwiki_backend, search_top_k, local_rerank_page_count, max_evidence_snippets,
-                    max_evidence_chars, max_observation_chars, use_graph_expansion,
-                    graph_focus_doc_count, graph_candidate_quota,
-                    graph_w_src, graph_w_anchor, graph_w_title, graph_w_out
-                ): (idx, sample)
-                for idx, sample in enumerate(samples, 1)
-            }
+            if labeled:
+                em_sum += float(record["exact_match"])
+                joint_f1_sum += float(record["joint_f1"])
+                pbar.set_postfix(
+                    EM=f"{em_sum / len(records) * 100:.1f}%",
+                    Joint_F1=f"{joint_f1_sum / len(records) * 100:.1f}%",
+                )
 
-            for future in as_completed(future_to_meta):
-                idx, sample = future_to_meta[future]
-                try:
-                    eval_metrics, trajectory_entry = future.result()
-                except Exception as exc:
-                    logger.exception(f"Error processing question {idx}: {exc}")
-                    eval_metrics, trajectory_entry = build_failure_record(sample, idx, exc)
+        if settings["concurrency"] == 1:
+            for idx, sample in pending:
+                save(run_question(sample, idx, *work))
+        else:
+            executor = ThreadPoolExecutor(max_workers=settings["concurrency"])
+            try:
+                futures = [executor.submit(run_question, sample, idx, *work) for idx, sample in pending]
+                for future in as_completed(futures):
+                    save(future.result())
+            except BaseException:
+                # Ctrl-C: drop queued questions; saved ones stay in trajectories.jsonl for --resume.
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            executor.shutdown()
+    session_seconds = time.time() - session_started
 
-                results.append(eval_metrics)
-                full_trajectories.append(trajectory_entry)
-
-                current_em = sum(r["exact_match"] for r in results) / len(results)
-                current_joint_f1 = sum(r["joint_f1"] for r in results) / len(results)
-                pbar.set_postfix({
-                    "EM": f"{current_em * 100:.1f}%",
-                    "Joint_F1": f"{current_joint_f1 * 100:.1f}%",
-                    "Steps": eval_metrics["step_count"],
-                })
-                pbar.update(1)
-
-    pbar.close()
-    results.sort(key=lambda r: r.get("idx", 0))
-    full_trajectories.sort(key=lambda t: t.get("idx", 0))
-
-    total_time = time.time() - total_start_time
-    total_count = len(results)
-    avg_em = sum(r["exact_match"] for r in results) / total_count if total_count else 0
-    avg_f1 = sum(r["f1"] for r in results) / total_count if total_count else 0
-    avg_sp_em = sum(r["sp_em"] for r in results) / total_count if total_count else 0
-    avg_sp_f1 = sum(r["sp_f1"] for r in results) / total_count if total_count else 0
-    avg_joint_em = sum(r["joint_em"] for r in results) / total_count if total_count else 0
-    avg_joint_f1 = sum(r["joint_f1"] for r in results) / total_count if total_count else 0
-    avg_doc_f1 = sum(r["doc_f1"] for r in results) / total_count if total_count else 0
-    avg_steps = sum(r["step_count"] for r in results) / total_count if total_count else 0
-    avg_lat = sum(r["latency"] for r in results) / total_count if total_count else 0
-    avg_observed_doc_recall = sum(r["observed_gold_document_recall"] for r in results) / total_count if total_count else 0
-    avg_observed_sp_recall = sum(r["observed_gold_supporting_fact_recall"] for r in results) / total_count if total_count else 0
-    full_observed_count = sum(r["all_gold_supporting_facts_observed"] for r in results)
-    avg_supplied_context_sp_recall = sum(r["hotpot_supplied_context_gold_supporting_fact_recall"] for r in results) / total_count if total_count else 0
-    full_supplied_context_count = sum(r["hotpot_supplied_context_has_all_gold_supporting_facts"] for r in results)
-    failed_count = sum(bool(r.get("failed")) for r in results)
-
-    summary_text = (
-        "\n=== HOTPOTQA DEV METRICS (OFFICIAL FORMULAS) ===\n"
-        f"Answer Exact Match (EM):      {avg_em * 100:.1f}%\n"
-        f"Answer F1 Score:              {avg_f1 * 100:.1f}%\n"
-        f"Supporting Facts EM:          {avg_sp_em * 100:.1f}%\n"
-        f"Supporting Facts F1:          {avg_sp_f1 * 100:.1f}%\n"
-        f"Joint Exact Match (Joint EM): {avg_joint_em * 100:.1f}%\n"
-        f"Joint F1 Score (Joint F1):    {avg_joint_f1 * 100:.1f}%\n"
-        f"Supporting Document F1*:      {avg_doc_f1 * 100:.1f}%\n"
-        f"Observed Gold Document Recall*: {avg_observed_doc_recall * 100:.1f}%\n"
-        f"Observed Gold SP Recall*:       {avg_observed_sp_recall * 100:.1f}%\n"
-        f"All Gold SP Observed*:          {full_observed_count}/{total_count} ({(full_observed_count / total_count * 100) if total_count else 0:.1f}%)\n"
-        f"Hotpot Supplied-Context Gold SP Recall*: {avg_supplied_context_sp_recall * 100:.1f}%\n"
-        f"Hotpot Supplied Context Has All Gold SP*: {full_supplied_context_count}/{total_count} ({(full_supplied_context_count / total_count * 100) if total_count else 0:.1f}%)\n"
-        f"Avg Hops / Question:           {avg_steps:.2f}\n"
-        f"Avg Latency / Question:        {avg_lat:.2f}s\n"
-        f"Failed Questions:              {failed_count}\n"
-        f"Total Evaluation Time:         {total_time:.2f}s\n"
-        "* Diagnostic metric, not an official HotpotQA leaderboard metric.\n"
-    )
-    print(summary_text)
-    logger.info(summary_text)
-
-    results_json_path = os.path.join(output_dir, "results.json")
-    with open(results_json_path, "w") as f:
+    sample_ids = {question_id(s, idx) for idx, s in enumerate(samples, 1)}
+    final = sorted((r for r in records if r["id"] in sample_ids), key=lambda r: r["idx"])
+    results = [{k: v for k, v in r.items() if k not in TRACE_FIELDS} for r in final]
+    results_path = os.path.join(output_dir, "results.json")
+    with open(results_path, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2, ensure_ascii=False)
+    prediction_path, gold_path = write_official_files(samples, final, output_dir, include_gold=labeled)
 
-    trajectories_json_path = os.path.join(output_dir, "trajectories.json")
-    with open(trajectories_json_path, "w") as f:
-        json.dump(full_trajectories, f, indent=2, ensure_ascii=False)
+    usage = summarize_usage(final, len(pending), session_seconds)
+    fullwiki = settings["retrieval_mode"] == "fullwiki"
+    manifest = {
+        "status": "complete",
+        "system": system,
+        "runner": RUNNER_NAMES[system],
+        "started_at": started_at,
+        "finished_at": datetime.now().isoformat(),
+        "settings": settings,
+        "model": settings["model_name"],
+        "inference_base_url": settings["api_base"],
+        "retrieval_mode": settings["retrieval_mode"],
+        "retriever": settings["retriever"] if fullwiki else settings["retrieval_mode"],
+        "dataset_source": settings["dataset_source"],
+        "evaluation_split": settings["evaluation_split"],
+        "requested_samples": num_samples,
+        "dataset_size": len(samples),
+        "completed_records": len(final),
+        "failed_records": sum(bool(r.get("failed")) for r in final),
+        "resumed_records": len(saved),
+        "concurrency": settings["concurrency"],
+        "retrieval_backend": backend.describe() if backend is not None else None,
+        # Wall time of one uninterrupted session; a resumed run has no single figure,
+        # so compare_results.py leaves its throughput out instead of overstating it.
+        "total_evaluation_seconds": None if saved else round(session_seconds, 3),
+        "usage": usage,
+        "official_prediction_file": os.path.basename(prediction_path),
+        "official_gold_file": os.path.basename(gold_path) if gold_path else None,
+        **protocol_fields(system, settings),
+    }
 
-    portfolio_dir = os.path.join(os.path.dirname(__file__), "..", "portfolio")
-    os.makedirs(portfolio_dir, exist_ok=True)
-    portfolio_json_path = os.path.join(portfolio_dir, "portfolio_trajectories.json")
-    with open(portfolio_json_path, "w") as f:
-        json.dump(full_trajectories, f, indent=2, ensure_ascii=False)
+    official = None
+    agrees = True
+    if labeled:
+        segmented = compute_metrics_by_type(results)
+        official = run_official_evaluator(prediction_path, gold_path)
+        ours = official_metric_means(results)
+        agrees = all(abs(official[key] - ours[key]) <= 1e-9 for key in official)
+        manifest.update({
+            "segmented_metrics": segmented,
+            "official_evaluator": official,
+            "official_evaluator_agrees": agrees,
+        })
+    manifest_path = write_run_manifest(output_dir, manifest)
 
-    segmented_summary = compute_metrics_by_type(results)
-    print_segmented_report(segmented_summary, model_name=f"ReAct Agent ({model_name})")
+    print_summary(system, settings, results, usage, official)
+    if labeled:
+        print_segmented_report(segmented, model_name=f"{RUN_LABELS[system]} ({settings['model_name']})")
+        generate_eval_plots_and_report(results, output_dir=output_dir, run_label=RUN_LABELS[system])
+    print(f"Saved {RECORDS_FILE}, results.json, {os.path.basename(prediction_path)}"
+          f"{', ' + os.path.basename(gold_path) if gold_path else ''}, run_manifest.json and run.log"
+          f" to {output_dir}")
+    if not agrees:
+        raise RuntimeError(
+            f"eval/metrics.py disagrees with the official evaluator; compare 'official_evaluator' "
+            f"with results.json ({manifest_path})."
+        )
+    return manifest
 
-    prediction_path, gold_path = write_official_files(samples, full_trajectories, output_dir)
-    save_portfolio_trajectories(full_trajectories, segmented_summary, portfolio_json_path)
 
-    manifest_path = write_run_manifest(
-        output_dir,
-        {
-            "runner": "react",
-            "started_at": run_started_at,
-            "finished_at": datetime.now().isoformat(),
-            "model": model_name,
-            "inference_base_url": api_base,
-            "retrieval_mode": mode,
-            "dataset_source": source,
-            "requested_samples": num_samples,
-            "dataset_size": total,
-            "completed_records": total_count,
-            "failed_records": failed_count,
-            "concurrency": concurrency,
-            "max_hops": max_hops,
-            "documents_per_search": search_top_k if mode == "fullwiki" else 1,
-            "retrieval_top_k": search_top_k if mode == "fullwiki" else 1,
-            "local_rerank_page_count": local_rerank_page_count if mode == "fullwiki" else None,
-            "max_working_evidence_snippets": max_evidence_snippets if mode == "fullwiki" else None,
-            "max_working_evidence_characters": max_evidence_chars if mode == "fullwiki" else None,
-            "working_evidence_policy": "lookup_protected_then_within_search_sentence_rank" if mode == "fullwiki" else None,
-            "max_observation_characters": max_observation_chars if mode == "fullwiki" else None,
-            "duplicate_search_guard": mode == "fullwiki",
-            "exact_title_current_page_override": True,
-            "retriever": retriever if mode == "fullwiki" else mode,
-            "retrieval_backend": fullwiki_backend.describe() if fullwiki_backend is not None else None,
-            "segmented_metrics": segmented_summary,
-            "total_evaluation_seconds": round(total_time, 3),
-            "official_prediction_file": os.path.basename(prediction_path),
-            "official_gold_file": os.path.basename(gold_path),
-        },
+def parse_overrides(items):
+    overrides = {}
+    for item in items or []:
+        key, sep, raw = item.partition("=")
+        if not sep or not key.strip():
+            raise SystemExit(f"--set expects KEY=VALUE, got {item!r}")
+        overrides[key.strip()] = yaml.safe_load(raw)
+    return overrides
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Evaluate the ReAct agent or the single-pass RAG baseline on HotpotQA."
     )
+    parser.add_argument("--system", choices=SYSTEMS, default="react")
+    parser.add_argument("--config", help="Experiment YAML, e.g. config/fullwiki.yaml")
+    parser.add_argument("--samples", type=int, help="Evaluate only the first N questions")
+    parser.add_argument("--output-dir", help="Default: eval_results/<system>")
+    parser.add_argument("--mode", choices=sorted(CHOICES["retrieval_mode"]),
+                        help="Shorthand for --set retrieval_mode=...")
+    parser.add_argument("--source", choices=sorted(CHOICES["dataset_source"]),
+                        help="Shorthand for --set dataset_source=...")
+    parser.add_argument("--concurrency", type=int, help="Shorthand for --set concurrency=...")
+    parser.add_argument("--set", dest="overrides", action="append", metavar="KEY=VALUE",
+                        help="Override any YAML setting, e.g. --set react_top_k=10 (repeatable)")
+    restart = parser.add_mutually_exclusive_group()
+    restart.add_argument("--resume", action="store_true",
+                         help="Continue the run saved in --output-dir")
+    restart.add_argument("--overwrite", action="store_true",
+                         help="Discard results already saved in --output-dir")
+    args = parser.parse_args(argv)
+    if args.samples is not None and args.samples < 1:
+        parser.error("--samples must be >= 1")
 
-    print(f"Saved evaluation raw JSON to: {results_json_path}")
-    print(f"Saved ReAct trajectories JSON to: {trajectories_json_path}")
-    print(f"Saved official-format predictions to: {prediction_path}")
-    print(f"Saved evaluator-compatible gold file to: {gold_path}")
-    print(f"Saved run manifest to: {manifest_path}")
-    print(f"Saved execution log file to: {log_file}")
-    print(f"Exported portfolio trajectories to: {portfolio_json_path}")
-
-    generate_eval_plots_and_report(results, output_dir=output_dir, run_label="ReAct Agent")
-
-
-from config import (
-    FULLWIKI_INDEX_DIR,
-    LLM_MODEL_NAME,
-    MAX_AGENT_HOPS,
-    OPENAI_API_BASE,
-    OPENAI_API_KEY,
-    REACT_LOCAL_RERANK_PAGE_COUNT,
-    REACT_MAX_EVIDENCE_CHARS,
-    REACT_MAX_EVIDENCE_SNIPPETS,
-    REACT_MAX_OBSERVATION_CHARS,
-    REACT_SEARCH_TOP_K,
-    REACT_LOCAL_RERANKER_BATCH_SIZE,
-    REACT_LOCAL_RERANKER_DEVICE,
-    REACT_LOCAL_RERANKER_MAX_LENGTH,
-    REACT_LOCAL_RERANKER_MODEL,
-    load_eval_config,
-)
+    overrides = parse_overrides(args.overrides)
+    for key, value in (("retrieval_mode", args.mode), ("dataset_source", args.source),
+                       ("concurrency", args.concurrency)):
+        if value is not None:
+            overrides[key] = value
+    settings = resolve_settings(args.config, overrides)
+    run(
+        args.system,
+        settings,
+        args.output_dir or os.path.join("eval_results", args.system),
+        num_samples=args.samples,
+        resume=args.resume,
+        overwrite=args.overwrite,
+    )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run ReAct HotpotQA Benchmark")
-    parser.add_argument("--config", type=str, default=None, help="Path to YAML configuration file (e.g. config/fullwiki.yaml)")
-    parser.add_argument("--samples", type=int, default=None, help="Number of questions to test (default: all)")
-    parser.add_argument("--mode", choices=["offline", "fullwiki", "live"], default=None, help="Retrieval mode")
-    parser.add_argument("--retriever", choices=["bm25", "dense", "hybrid"], default=None, help="FullWiki first-stage retriever")
-    parser.add_argument("--index-dir", type=str, default=FULLWIKI_INDEX_DIR, help="FullWiki index directory")
-    parser.add_argument("--top-k", type=int, default=None, help="Documents returned by each adaptive FullWiki search")
-    parser.add_argument("--max-evidence-snippets", "--max-evidence-docs", dest="max_evidence_snippets", type=int, default=None, help="Maximum sentence snippets retained in ReAct Active Evidence Memory")
-    parser.add_argument("--max-evidence-chars", type=int, default=None, help="Maximum characters in ReAct Active Evidence Memory")
-    parser.add_argument("--local-rerank-pages", type=int, default=None, help="Number of locally reranked pages opened for exhaustive sentence scoring")
-    parser.add_argument("--max-observation-chars", type=int, default=None, help="Maximum characters rendered by each FullWiki search observation")
-    parser.add_argument("--candidate-k", type=int, default=None, help="First-stage RRF candidate pool size")
-    parser.add_argument("--rrf-k", type=int, default=None, help="Reciprocal Rank Fusion smoothing parameter")
-    parser.add_argument("--source", choices=["sample", "huggingface", "official_json"], default=None, help="Dataset source")
-    parser.add_argument("--model", type=str, default=None, help="LLM model name")
-    parser.add_argument("--api-base", type=str, default=None, help="Local vLLM / OpenAI server URL")
-    parser.add_argument("--output-dir", type=str, default="eval_results/react", help="Directory for outputs")
-    parser.add_argument("--concurrency", type=int, default=16, help="Number of concurrent worker threads")
-    parser.add_argument("--reranker-model", type=str, default=None, help="Query-local cross-encoder reranker model name")
-    parser.add_argument("--reranker-device", type=str, default=None, help="Query-local reranker device (cpu/cuda)")
-    parser.add_argument("--max-hops", type=int, default=None, help="Maximum hops per question")
-    parser.add_argument("--enable-graph-expansion", action="store_true", default=False, help="Enable precision hyperlink graph expansion")
-    parser.add_argument("--disable-graph-expansion", action="store_true", default=False, help="Disable precision hyperlink graph expansion")
-
-    args = parser.parse_args()
-    cfg = load_eval_config(args.config) if args.config else {}
-
-    mode = args.mode or cfg.get("retrieval_mode") or "offline"
-    retriever = args.retriever or cfg.get("retriever") or "hybrid"
-    search_top_k = args.top_k or cfg.get("react_top_k") or REACT_SEARCH_TOP_K
-    local_rerank_page_count = args.local_rerank_pages or cfg.get("local_rerank_page_count") or REACT_LOCAL_RERANK_PAGE_COUNT
-    max_evidence_snippets = args.max_evidence_snippets or cfg.get("max_evidence_snippets") or REACT_MAX_EVIDENCE_SNIPPETS
-    max_evidence_chars = args.max_evidence_chars or cfg.get("max_evidence_chars") or REACT_MAX_EVIDENCE_CHARS
-    max_observation_chars = args.max_observation_chars or cfg.get("max_observation_chars") or REACT_MAX_OBSERVATION_CHARS
-    source = args.source or cfg.get("dataset_source") or "sample"
-    model = args.model or cfg.get("model_name") or LLM_MODEL_NAME
-    api_base = args.api_base or cfg.get("api_base") or OPENAI_API_BASE
-    max_hops = args.max_hops or cfg.get("max_tool_steps") or MAX_AGENT_HOPS
-
-    candidate_k = args.candidate_k or cfg.get("candidate_k") or FULLWIKI_SEARCH_CANDIDATES
-    rrf_k = args.rrf_k or cfg.get("rrf_k") or FULLWIKI_RRF_K
-    reranker_model = args.reranker_model or cfg.get("local_reranker_model") or cfg.get("memory_reranker_model") or REACT_LOCAL_RERANKER_MODEL
-    reranker_device = args.reranker_device or cfg.get("local_reranker_device") or cfg.get("memory_reranker_device") or REACT_LOCAL_RERANKER_DEVICE
-    reranker_batch_size = cfg.get("local_reranker_batch_size") or cfg.get("memory_reranker_batch_size") or REACT_LOCAL_RERANKER_BATCH_SIZE
-    reranker_max_length = cfg.get("local_reranker_max_length") or cfg.get("memory_reranker_max_length") or REACT_LOCAL_RERANKER_MAX_LENGTH
-
-    if args.enable_graph_expansion:
-        use_graph_expansion = True
-    elif args.disable_graph_expansion:
-        use_graph_expansion = False
-    else:
-        cfg_graph = cfg.get("use_graph_expansion")
-        use_graph_expansion = bool(cfg_graph) if cfg_graph is not None else USE_GRAPH_EXPANSION
-
-    graph_focus_doc_count = cfg.get("graph_focus_doc_count") or GRAPH_FOCUS_DOC_COUNT
-    graph_candidate_quota = cfg.get("graph_candidate_quota") or GRAPH_CANDIDATE_QUOTA
-    graph_w_src = cfg.get("graph_weight_source_sent_score") or GRAPH_WEIGHT_SOURCE_SENT_SCORE
-    graph_w_anchor = cfg.get("graph_weight_anchor_overlap") or GRAPH_WEIGHT_ANCHOR_OVERLAP
-    graph_w_title = cfg.get("graph_weight_title_overlap") or GRAPH_WEIGHT_TITLE_OVERLAP
-    graph_w_out = cfg.get("graph_weight_outdegree_penalty") or GRAPH_WEIGHT_OUTDEGREE_PENALTY
-
-    run_benchmark(
-        num_samples=args.samples,
-        mode=mode,
-        model_name=model,
-        source=source,
-        api_base=api_base,
-        output_dir=args.output_dir,
-        concurrency=args.concurrency,
-        max_hops=max_hops,
-        retriever=retriever,
-        candidate_k=candidate_k,
-        rrf_k=rrf_k,
-        index_dir=args.index_dir,
-        search_top_k=search_top_k,
-        local_rerank_page_count=local_rerank_page_count,
-        max_evidence_snippets=max_evidence_snippets,
-        max_evidence_chars=max_evidence_chars,
-        max_observation_chars=max_observation_chars,
-        use_graph_expansion=use_graph_expansion,
-        graph_focus_doc_count=graph_focus_doc_count,
-        graph_candidate_quota=graph_candidate_quota,
-        graph_w_src=graph_w_src,
-        graph_w_anchor=graph_w_anchor,
-        graph_w_title=graph_w_title,
-        graph_w_out=graph_w_out,
-        reranker_model=reranker_model,
-        reranker_device=reranker_device,
-        reranker_batch_size=reranker_batch_size,
-        reranker_max_length=reranker_max_length,
-    )
+    main()

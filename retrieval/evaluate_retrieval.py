@@ -37,6 +37,7 @@ def main():
     parser.add_argument("--index-dir", default=FULLWIKI_INDEX_DIR)
     parser.add_argument("--modes", nargs="+", choices=["bm25", "dense", "hybrid"], default=["bm25", "dense", "hybrid"])
     parser.add_argument("--ks", nargs="+", type=int, default=[1, 5, 10, 20])
+    parser.add_argument("--nprobe", type=int, default=None, help="Dense IVF probes (default: the nprobe stored in the index manifest)")
     parser.add_argument("--output", default="eval_results/retrieval/retrieval_results.json")
     args = parser.parse_args()
 
@@ -47,6 +48,7 @@ def main():
         dense_index_path=os.path.join(args.index_dir, "dense.faiss"),
         manifest_path=os.path.join(args.index_dir, "manifest.json"),
         mode="hybrid" if any(mode in {"dense", "hybrid"} for mode in args.modes) else "bm25",
+        dense_nprobe=args.nprobe,
     )
 
     totals = {mode: {k: 0.0 for k in args.ks} for mode in args.modes}

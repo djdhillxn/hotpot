@@ -78,6 +78,7 @@ class FullWikiSearchBackend:
         candidate_k=FULLWIKI_SEARCH_CANDIDATES,
         rrf_k=FULLWIKI_RRF_K,
         dense_query_device=DENSE_QUERY_DEVICE,
+        dense_nprobe=None,
         local_reranker_model=None,
         local_reranker_device="cpu",
         local_reranker_max_length=512,
@@ -94,6 +95,7 @@ class FullWikiSearchBackend:
         self.candidate_k = int(candidate_k)
         self.rrf_k = int(rrf_k)
         self.dense_query_device = dense_query_device
+        self._requested_dense_nprobe = dense_nprobe
         self.bm25_index_dir = str(bm25_index_dir)
         self.dense_index_path = str(dense_index_path)
         self.manifest_path = str(manifest_path)
@@ -311,8 +313,10 @@ class FullWikiSearchBackend:
 
         dense_manifest = self.manifest.get("dense", {})
         self.dense_model_name = dense_manifest.get("model", "BAAI/bge-base-en-v1.5")
-        nprobe_default = dense_manifest.get("nprobe", 16)
-        self.dense_nprobe = int(os.getenv("FULLWIKI_DENSE_NPROBE", str(nprobe_default)))
+        nprobe = self._requested_dense_nprobe
+        if nprobe is None:
+            nprobe = dense_manifest.get("nprobe", 16)
+        self.dense_nprobe = int(nprobe)
         self.faiss = faiss
 
         # Set FAISS OpenMP threads explicitly to prevent CPU oversubscription across 64 workers

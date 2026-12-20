@@ -251,15 +251,15 @@ def test_official_prediction_artifacts_have_hotpot_schema(tmp_path):
             "supporting_facts": [["A", 0], ["B", 1]],
         }
     ]
-    trajectories = [
+    records = [
         {
             "id": "q1",
-            "predicted_answer": "no",
+            "pred_answer": "no",
             "predicted_supporting_facts": [["A", 0], ["B", 1]],
         }
     ]
 
-    prediction_path, gold_path = write_official_files(samples, trajectories, str(tmp_path))
+    prediction_path, gold_path = write_official_files(samples, records, str(tmp_path))
     prediction = json.loads(open(prediction_path).read())
     gold = json.loads(open(gold_path).read())
 
@@ -327,3 +327,47 @@ def test_react_allows_repeated_lookup_to_advance_current_page_matches():
     assert toolset.lookup_calls == 2
     assert state["final_answer"] == "answer"
     assert state["predicted_supporting_facts"] == [["Example", 2]]
+
+
+def test_blocked_repeat_search_does_not_relog_previous_retrieval():
+    class CountingSearchTool:
+        def __init__(self):
+            self.search_calls = 0
+            self.current_page_title = None
+            self.last_result = None
+
+        def reset(self):
+            self.__init__()
+
+        def search(self, query):
+            self.search_calls += 1
+            self.current_page_title = "Example"
+            self.last_result = {
+                "action": "search",
+                "query": query,
+                "title": "Example",
+                "hits": [{"title": "Example", "sentences": [{"sent_id": 0, "text": "Example page."}]}],
+            }
+            return "Observation: [Example | sent 0] Example page."
+
+        def lookup(self, keyword):
+            raise AssertionError("lookup is not used in this test")
+
+    fake_llm = FakeListChatModel(responses=[
+        "Thought: Open the page.\nAction: search[Example]",
+        "Thought: Search again.\nAction: search[Example]",
+        "Thought: Now an unparseable action.\nAction: dance",
+        'Thought: Done.\nAction: finish[answer]\nSupport: [["Example", 0]]',
+    ])
+    toolset = CountingSearchTool()
+
+    state = run_react_agent(question="What is the answer?", llm=fake_llm, toolset=toolset, max_hops=4)
+
+    steps = state["steps"]
+    assert toolset.search_calls == 1
+    assert steps[0]["retrieval"]["query"] == "Example"
+    assert "previously executed" in steps[1]["observation"]
+    assert "retrieval" not in steps[1]
+    assert steps[2]["action_type"] == "invalid"
+    assert "retrieval" not in steps[2]
+    assert all("llm_usage" in step for step in steps)

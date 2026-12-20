@@ -67,18 +67,27 @@ def observed_evidence_diagnostics(gold_supporting_facts, gold_titles, observed_s
     }
 
 
-def write_official_files(samples, trajectories, output_dir):
+def write_official_files(samples, records, output_dir, include_gold=True):
+    """Write predictions in the official HotpotQA format, plus the matching gold file.
+
+    official_predictions.json is {"answer": {id: answer}, "sp": {id: [[title, sent_id], ...]}},
+    the format hotpot_evaluate_v1.py scores and the only file a FullWiki leaderboard
+    submission needs. Without gold labels (the test split) no gold file is written.
+    """
     os.makedirs(output_dir, exist_ok=True)
 
     prediction = {"answer": {}, "sp": {}}
-    for trajectory in trajectories:
-        qid = str(trajectory["id"])
-        prediction["answer"][qid] = trajectory.get("predicted_answer", "No Answer")
-        prediction["sp"][qid] = trajectory.get("predicted_supporting_facts", [])
+    for record in records:
+        qid = str(record["id"])
+        prediction["answer"][qid] = record.get("pred_answer", "No Answer")
+        prediction["sp"][qid] = record.get("predicted_supporting_facts", [])
 
     prediction_path = os.path.join(output_dir, "official_predictions.json")
     with open(prediction_path, "w") as f:
         json.dump(prediction, f, indent=2, ensure_ascii=False)
+
+    if not include_gold:
+        return prediction_path, None
 
     gold = []
     for sample in samples:
@@ -105,22 +114,88 @@ def write_run_manifest(output_dir, manifest):
     return path
 
 
-def save_portfolio_trajectories(eval_records, summary_stats, output_path="eval_results/portfolio_trajectories.json"):
-    """Saves the full evaluation payload including segmented stats and trajectory logs."""
-    out_dir = os.path.dirname(output_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
+def fact_pairs(items):
+    """[[title, sent_id], ...] from logged sentence or snippet dicts."""
+    return [[item.get("title"), item.get("sent_id")] for item in items or [] if isinstance(item, dict)]
 
-    payload = {
-        "metadata": {
-            "description": "HotpotQA Portfolio Evaluation Run with Segmented Question-Type Metrics",
-            "metrics_summary": summary_stats,
-        },
-        "trajectories": eval_records,
+
+def _shown_facts(retrieval):
+    hits = retrieval.get("hits") or []
+    if not hits and retrieval.get("title"):
+        hits = [{"title": retrieval["title"], "sentences": retrieval.get("sentences")}]
+    return [
+        [hit.get("title"), sentence.get("sent_id")]
+        for hit in hits
+        for sentence in hit.get("sentences") or []
+        if isinstance(sentence, dict)
+    ]
+
+
+def compact_retrieval(retrieval):
+    """Summarize one tool call's telemetry for the saved trajectory.
+
+    Keeps the reranked page list as [doc_id, title, first-stage rank, reranker score],
+    the (title, sent_id) pairs the model was shown, memory changes and cost. Sentence
+    texts are dropped: the corpus restores any of them from (title, sent_id), and the
+    step's observation already holds exactly what the model read.
+    """
+    def score(value):
+        return None if value is None else round(float(value), 4)
+
+    ranked = retrieval.get("local_reranked_hits") or retrieval.get("retrieved_hits") or []
+    compact = {
+        "action": retrieval.get("action"),
+        "query": retrieval.get("query"),
+        "status": retrieval.get("status"),
+        "page": retrieval.get("current_page") or retrieval.get("title"),
+        "ranked": [
+            [hit.get("doc_id"), hit.get("title"), hit.get("retrieval_rank", hit.get("rank")),
+             score(hit.get("local_rerank_score"))]
+            for hit in ranked
+        ],
+        "shown": _shown_facts(retrieval),
+        "reranker_pairs": int(retrieval.get("local_page_pair_count") or 0)
+        + int(retrieval.get("local_sentence_pair_count") or 0),
+        "latency_ms": (retrieval.get("latency_ms") or {}).get("total"),
     }
+    if retrieval.get("current_page_selection_reason"):
+        compact["selection"] = retrieval["current_page_selection_reason"]
+    if retrieval.get("new_evidence_snippets"):
+        compact["memory_added"] = fact_pairs(retrieval["new_evidence_snippets"])
+    if retrieval.get("evicted_evidence_snippets"):
+        compact["memory_evicted"] = fact_pairs(retrieval["evicted_evidence_snippets"])
+    return compact
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
 
-    return output_path
+def compact_step(step):
+    """A trajectory step as saved: everything the model wrote and read, compact retrieval."""
+    step = dict(step)
+    if isinstance(step.get("retrieval"), dict):
+        step["retrieval"] = compact_retrieval(step["retrieval"])
+    return step
 
+
+def usage_from_steps(steps):
+    """Per-question cost: LLM calls and tokens, tool calls, cross-encoder pairs scored.
+
+    tool_calls counts the search/lookup actions the model issued (a blocked repeat
+    search counts but runs no retrieval). Token totals are None when the server did
+    not report usage for some call.
+    """
+    llm_steps = [step for step in steps if "llm_latency_seconds" in step]
+
+    def tokens(key):
+        values = [(step.get("llm_usage") or {}).get(key) for step in llm_steps]
+        return None if None in values else sum(values)
+
+    retrievals = [step["retrieval"] for step in steps if isinstance(step.get("retrieval"), dict)]
+    return {
+        "llm_calls": len(llm_steps),
+        "prompt_tokens": tokens("prompt_tokens"),
+        "completion_tokens": tokens("completion_tokens"),
+        "tool_calls": sum(1 for step in steps if step.get("action_type") in {"search", "lookup"}),
+        "reranker_pairs": sum(
+            int(r.get("local_page_pair_count") or 0) + int(r.get("local_sentence_pair_count") or 0)
+            for r in retrievals
+        ),
+    }

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ReAct Multi-Hop Agent Trajectory Portfolio Inspector</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>ReAct Agent Multi-Hop Trajectory Visualizer</h1>
+      <p>Interactive reasoning trace inspector for HotpotQA FullWiki benchmark</p>
+    </header>
+
+    <div class="layout">
+      <div class="sidebar">
+        <h3>Evaluated Questions</h3>
+        <ul id="questionList" class="question-list"></ul>
+      </div>
+
+      <div class="main-content">
+        <h2 id="targetQuestion" style="color: #f0f6fc; margin-top: 0;">Select a Question</h2>
+        
+        <div class="metrics-bar">
+          <div class="metric-card">
+            <label>Prediction</label>
+            <span id="predictedAnswer">-</span>
+          </div>
+          <div class="metric-card">
+            <label>Ground Truth</label>
+            <span id="groundTruth">-</span>
+          </div>
+          <div class="metric-card">
+            <label>Joint F1</label>
+            <span id="jointF1">-</span>
+          </div>
+          <div class="metric-card">
+            <label>Hops</label>
+            <span id="totalSteps">-</span>
+          </div>
+        </div>
+
+        <h3 style="color: #58a6ff;">ReAct Reasoning Trajectory</h3>
+        <div id="stepsContainer"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

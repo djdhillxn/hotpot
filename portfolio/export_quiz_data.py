@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build the single compact JSON artifact used by the HotpotQA portfolio quiz.
 
-The evaluator intentionally keeps exhaustive trajectories for research. This
-exporter removes retrieval internals, duplicated raw model output, diagnostics,
-and infrastructure telemetry while retaining every question, both answers, all
-six official scores, supporting facts, visited pages, and the complete readable
+Input is eval_results/<system>/trajectories.jsonl from eval/run_eval.py (older
+JSON trajectory files also work). The exporter drops retrieval telemetry, raw model
+output and diagnostics while retaining every question, both answers, all six
+official scores, supporting facts, visited pages, and the complete readable
 Thought/Action/Observation trace.
 """
 
@@ -210,11 +210,19 @@ def build_quiz_payload(payload, max_observation_chars=None, limit=None):
     }
 
 
+def load_trajectories(path):
+    """Records from a trajectories.jsonl file, or the payload of an older JSON file."""
+    with path.open(encoding="utf-8") as handle:
+        if path.suffix == ".jsonl":
+            return [json.loads(line) for line in handle if line.strip()]
+        return json.load(handle)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Export a compact HotpotQA quiz artifact from evaluator trajectories."
     )
-    parser.add_argument("input", type=Path, help="trajectories.json or portfolio_trajectories.json")
+    parser.add_argument("input", type=Path, help="trajectories.jsonl from eval/run_eval.py (or an older trajectories.json)")
     parser.add_argument("output", type=Path, help="Destination quiz JSON path")
     parser.add_argument(
         "--observation-chars",
@@ -241,8 +249,7 @@ def main():
     if args.limit is not None and args.limit < 1:
         raise SystemExit("--limit must be at least 1")
 
-    with args.input.open(encoding="utf-8") as handle:
-        source_payload = json.load(handle)
+    source_payload = load_trajectories(args.input)
 
     quiz_payload = build_quiz_payload(
         source_payload,

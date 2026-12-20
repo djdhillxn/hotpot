@@ -1,14 +1,5 @@
-from .state import create_initial_state
-from .prompt import REACT_PROMPT_SYSTEM
-from .parser import parse_react_output
-from .engine import create_react_agent_graph, run_react_agent
-from .baseline_rag import run_single_pass_rag
+"""ReAct agent (agent.engine) and single-pass RAG baseline (agent.baseline_rag).
 
-__all__ = [
-    "create_initial_state",
-    "REACT_PROMPT_SYSTEM",
-    "parse_react_output",
-    "create_react_agent_graph",
-    "run_react_agent",
-    "run_single_pass_rag",
-]
+Import from the submodules directly; importing this package stays light, so the
+baseline and the parsers work without LangGraph installed.
+"""

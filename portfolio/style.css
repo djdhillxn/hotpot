@@ -167,3 +167,10 @@ header p {
   padding: 8px;
   border-radius: 4px;
 }
+
+.obs-box pre {
+  margin: 4px 0 0;
+  font: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

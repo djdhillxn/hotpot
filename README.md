@@ -291,23 +291,18 @@ PYTHONPATH=. pytest tests/
 ### 6. Final reranked RAG baseline
 
 ```bash
-python eval/run_baseline.py \
-  --config config/fullwiki.yaml \
-  --source official_json \
-  --concurrency 64 \
-  --output-dir eval_results/baseline
+python eval/run_eval.py --system baseline --config config/fullwiki.yaml
 ```
 
 ### 7. Final ReAct benchmark
 
 ```bash
-python eval/run_eval.py \
-  --config config/fullwiki.yaml \
-  --source official_json \
-  --concurrency 64 \
-  --disable-graph-expansion \
-  --output-dir eval_results/react
+python eval/run_eval.py --system react --config config/fullwiki.yaml
 ```
+
+`config/fullwiki.yaml` holds every experiment setting (model, dataset, concurrency, retrieval and agent knobs); `.env` holds only machine-specific values such as the vLLM address and index paths (see `.env.example`). Override a setting for one run with `--set key=value`, for example `--set react_top_k=10`; unknown keys are rejected and the resolved settings are recorded in `run_manifest.json`.
+
+Each finished question is appended to `eval_results/<system>/trajectories.jsonl`. If a run is interrupted, rerun the same command with `--resume`; it skips saved questions and refuses to continue if any setting changed. Each run also reports cost per question (LLM calls, prompt and completion tokens, tool calls, reranker pairs) and throughput at the configured concurrency.
 
 ### 8. Final comparison and publication artifacts
 
@@ -319,13 +314,22 @@ python eval/compare_results.py \
   --publish-dir docs/results
 ```
 
-Optional: verify evaluator-format predictions independently:
+Every labeled run scores its `official_predictions.json` with the unmodified official evaluator (`eval/hotpot_evaluate_v1.py`, from the HotpotQA repository), records the scores in `run_manifest.json`, and fails if `eval/metrics.py` disagrees. To rerun it by hand:
 
 ```bash
-python hotpot_evaluate_v1.py \
+python eval/hotpot_evaluate_v1.py \
   eval_results/react/official_predictions.json \
   eval_results/react/official_gold.json
 ```
+
+### 9. Test-set predictions for the leaderboard
+
+```bash
+python eval/run_eval.py --system react --config config/fullwiki.yaml \
+  --set evaluation_split=test --output-dir eval_results/react_test
+```
+
+The test split has no answers, so this run writes `official_predictions.json`, the only file a FullWiki leaderboard submission needs, without scoring it.
 
 ---
 
@@ -341,6 +345,8 @@ python hotpot_evaluate_v1.py \
 - Sentence-level evidence memory with original HotpotQA sentence IDs.
 - Shared cross-worker cross-encoder batching for efficient GPU inference.
 - Run manifests containing exact corpus/index/model/configuration metadata.
+- Every run scored by the unmodified official evaluator, failing on any disagreement with the project metrics.
+- Resumable per-question JSONL records; a crash loses at most the questions in flight.
 - Final comparison validation that fails closed on mismatched experiments.
 
 ---
@@ -366,9 +372,9 @@ hotpot/
 │   ├── compare_results.py
 │   ├── dataset.py
 │   ├── metrics.py
+│   ├── hotpot_evaluate_v1.py   # official evaluator, unmodified
 │   ├── plot_results.py
-│   ├── run_baseline.py
-│   └── run_eval.py
+│   └── run_eval.py             # both systems: --system react|baseline
 ├── docs/
 │   └── architecture.mmd
 ├── portfolio/

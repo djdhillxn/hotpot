@@ -5,9 +5,9 @@ __pycache__/
 .pytest_cache/
 eval_results/
 *.png
-*.html
 *.log
 venv/
 .DS_Store
 data/fullwiki/
 indexes/fullwiki/
+portfolio/quiz_data.json
