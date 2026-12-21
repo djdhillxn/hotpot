@@ -26,7 +26,7 @@ from config import (
     FULLWIKI_INDEX_MANIFEST,
     FULLWIKI_RRF_K,
 )
-from retrieval.corpus import ensure_official_corpus
+from retrieval.corpus import ensure_mirror_corpus, ensure_official_corpus
 
 
 def java_major_version():
@@ -314,6 +314,11 @@ def verify_indexes(bm25_index_dir, dense_index_path, expected_docs=None):
 def main():
     parser = argparse.ArgumentParser(description="Build global HotpotQA FullWiki BM25 + dense indexes")
     parser.add_argument("--archive", default=FULLWIKI_ARCHIVE_PATH)
+    parser.add_argument(
+        "--mirror", action="store_true",
+        help="Build the corpus from the Hugging Face copy of the archive's records instead of the "
+             "archive itself; the copy is used only if it checks out against the official corpus.",
+    )
     parser.add_argument("--corpus-dir", default=FULLWIKI_CORPUS_DIR)
     parser.add_argument("--index-dir", default=FULLWIKI_INDEX_DIR)
     parser.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
@@ -334,12 +339,15 @@ def main():
     os.makedirs(FULLWIKI_DATA_DIR, exist_ok=True)
     os.makedirs(args.index_dir, exist_ok=True)
 
-    corpus_manifest = ensure_official_corpus(
-        archive_path=args.archive,
-        corpus_dir=args.corpus_dir,
-        force_download=args.force_download,
-        force_prepare=args.force_corpus,
-    )
+    if args.mirror:
+        corpus_manifest = ensure_mirror_corpus(args.corpus_dir, FULLWIKI_DATA_DIR, force_prepare=args.force_corpus)
+    else:
+        corpus_manifest = ensure_official_corpus(
+            archive_path=args.archive,
+            corpus_dir=args.corpus_dir,
+            force_download=args.force_download,
+            force_prepare=args.force_corpus,
+        )
     print(f"Prepared {corpus_manifest['document_count']:,} Wikipedia intro paragraphs.")
 
     bm25_dir = os.path.join(args.index_dir, "bm25")

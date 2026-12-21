@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from retrieval import corpus
 from retrieval.corpus import iter_hotpot_intro_records, normalize_intro_record
 from retrieval.fullwiki_retriever import (
     FullWikiRerankedBaselineRetriever,
@@ -642,3 +643,108 @@ def test_fallback_without_local_reranker_keeps_classic_current_page_lookup_behav
     assert "[Scott Derrickson | sent 0]" in observation
     lookup = retriever.lookup("Denver")
     assert "[Scott Derrickson | sent 1]" in lookup
+
+
+def _unreachable(*args, **kwargs):
+    import requests
+
+    raise requests.ConnectionError("No route to host")
+
+
+def test_a_failed_download_says_where_to_put_a_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(corpus.requests, "get", _unreachable)
+    target = tmp_path / "archive.tar.bz2"
+    with pytest.raises(RuntimeError) as failure:
+        corpus.download_file("https://example.invalid/archive.tar.bz2", target, expected_md5="0123abcd")
+    message = str(failure.value)
+    assert "No route to host" in message and str(target) in message and "0123abcd" in message
+    assert not target.exists() and not (tmp_path / "archive.tar.bz2.part").exists()
+
+
+def test_a_copy_already_in_place_is_used_without_the_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(corpus.requests, "get", _unreachable)
+    target = tmp_path / "archive.tar.bz2"
+    target.write_bytes(b"the official archive")
+    md5 = corpus.file_md5(target)
+    assert corpus.download_file("https://example.invalid/archive.tar.bz2", target, expected_md5=md5) == str(target)
+    with pytest.raises(RuntimeError, match="checksum mismatch"):  # a wrong copy is refused
+        corpus.download_file("https://example.invalid/archive.tar.bz2", target, expected_md5="0" * 32)
+
+
+def _official_record(page_id, title, sentences):
+    """A record as the official archive stores it (and the Hugging Face copy repacks it)."""
+    return {
+        "id": page_id, "url": f"https://en.wikipedia.org/wiki?curid={page_id}", "title": title,
+        "text": sentences, "charoffset": [], "text_with_links": sentences, "charoffset_with_links": [],
+    }
+
+
+_RECORDS = [
+    _official_record(12, "Anarchism", ["Anarchism is a political philosophy.", " It rejects the state."]),
+    _official_record(25, "Autism", ["Autism is a neurodevelopmental disorder."]),
+    _official_record(39, "Albedo", ["Albedo is a measure for reflectance.", " It is dimensionless."]),
+]
+
+
+def _json_lines_copy(path, records=_RECORDS, compress=False):
+    data = "".join(json.dumps(r) + "\n" for r in records).encode("utf-8")
+    path.write_bytes(bz2.compress(data) if compress else data)
+    return path
+
+
+def test_the_reader_takes_a_json_lines_copy_of_the_archive(tmp_path):
+    for compress in (False, True):
+        path = _json_lines_copy(tmp_path / f"copy-{compress}.jsonl", compress=compress)
+        records = list(iter_hotpot_intro_records(path))
+        assert [r["title"] for r in records] == ["Anarchism", "Autism", "Albedo"]
+        assert normalize_intro_record(records[0])["sentences"] == _RECORDS[0]["text"]
+
+
+def _prepared_copy(tmp_path, records=_RECORDS):
+    corpus_dir = tmp_path / "corpus"
+    manifest = corpus.prepare_jsonl_corpus(_json_lines_copy(tmp_path / "copy.jsonl", records), corpus_dir)
+    return manifest, corpus_dir
+
+
+def test_a_copy_is_kept_only_if_it_gives_the_official_corpus(tmp_path, monkeypatch):
+    manifest, corpus_dir = _prepared_copy(tmp_path)
+    monkeypatch.setattr(corpus, "FULLWIKI_CORPUS_DOCUMENTS", 3)
+    monkeypatch.setattr(corpus, "FULLWIKI_CORPUS_SHA256", manifest["corpus_sha256"])
+    dev = {"Anarchism": list(_RECORDS[0]["text"]), "Albedo": list(_RECORDS[2]["text"])}
+
+    checked = corpus.verify_copy(dict(manifest), corpus_dir, pages=dev)
+    assert checked["verified_against_official"] == {
+        "document_count": 3, "hotpotqa_dev_paragraphs_identical": 2, "corpus_sha256_matches_v1": True,
+    }
+    saved = json.loads((corpus_dir / "corpus_manifest.json").read_text())
+    assert saved["verified_against_official"]["corpus_sha256_matches_v1"] is True
+
+    # The same documents in another order: kept, and the fingerprint is reported as different
+    monkeypatch.setattr(corpus, "FULLWIKI_CORPUS_SHA256", "0" * 64)
+    assert corpus.verify_copy(dict(manifest), corpus_dir, pages=dev)["verified_against_official"][
+        "corpus_sha256_matches_v1"] is False
+
+    refusals = [
+        ({**dev, "Albedo": ["Albedo is a measure for reflectance.", "It is dimensionless."]}, "1 differ"),
+        ({**dev, "Ed Wood": ["Ed Wood was a filmmaker."]}, "1 are missing"),
+    ]
+    for pages, reason in refusals:
+        with pytest.raises(RuntimeError, match=reason):
+            corpus.verify_copy(dict(manifest), corpus_dir, pages=pages)
+        assert not (corpus_dir / "corpus_manifest.json").exists()  # a later build cannot reuse it
+        manifest, corpus_dir = _prepared_copy(tmp_path)
+
+    monkeypatch.setattr(corpus, "FULLWIKI_CORPUS_DOCUMENTS", 4)
+    with pytest.raises(RuntimeError, match="3 documents instead of 4"):
+        corpus.verify_copy(dict(manifest), corpus_dir, pages=dev)
+
+
+def test_the_mirror_build_checks_what_it_downloaded(tmp_path, monkeypatch):
+    copy = _json_lines_copy(tmp_path / "copy.jsonl")
+    monkeypatch.setattr(corpus, "download_mirror", lambda data_dir: str(copy))
+    monkeypatch.setattr(corpus, "dev_paragraphs", lambda: {"Autism": list(_RECORDS[1]["text"])})
+    monkeypatch.setattr(corpus, "FULLWIKI_CORPUS_DOCUMENTS", 3)
+    manifest = corpus.ensure_mirror_corpus(tmp_path / "corpus", tmp_path)
+    assert manifest["source"].startswith("huggingface.co/datasets/LovinYou/")
+    assert manifest["verified_against_official"]["hotpotqa_dev_paragraphs_identical"] == 1
+    assert manifest["document_count"] == 3

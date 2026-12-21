@@ -80,6 +80,20 @@ FULLWIKI_ARCHIVE_PATH = os.getenv(
 FULLWIKI_CORPUS_DIR = os.getenv(
     "FULLWIKI_CORPUS_DIR", os.path.join(FULLWIKI_DATA_DIR, "corpus")
 )
+# The corpus the official archive yields (v1's index manifest, August 2026). A corpus built from
+# a copy of the archive's records must have exactly this many documents and match every HotpotQA
+# dev paragraph; its fingerprint matches too if the copy keeps the archive's order.
+FULLWIKI_CORPUS_DOCUMENTS = 5233235
+FULLWIKI_CORPUS_SHA256 = "871838a975c3f96b07630627d9320be4e859d471ebbf278d52dc07145ef1cd3b"
+# The archive's only official host, nlp.stanford.edu, was down in December 2026. This Hugging Face
+# dataset holds the archive's records unmodified, as one JSON-lines file sorted by page id.
+FULLWIKI_MIRROR_REPO = "LovinYou/enwiki-20171001-pages-meta-current-withlinks-abstracts"
+FULLWIKI_MIRROR_FILE = "enwiki-20171001-pages-meta-current-withlinks-abstracts.tsv"  # JSON lines, despite .tsv
+FULLWIKI_MIRROR_REVISION = "dd8699459339f9a9c9fd4e4d47d181fb70392ce6"
+# HotpotQA's FullWiki dev set: its 66,573 context paragraphs come from the same archive
+HOTPOT_DEV_REPO = "hotpotqa/hotpot_qa"
+HOTPOT_DEV_FILE = "fullwiki/validation-00000-of-00001.parquet"
+HOTPOT_DEV_REVISION = "1908d6afbbead072334abe2965f91bd2709910ab"
 FULLWIKI_INDEX_DIR = os.getenv("FULLWIKI_INDEX_DIR", "indexes/fullwiki")
 FULLWIKI_BM25_INDEX_DIR = os.path.join(FULLWIKI_INDEX_DIR, "bm25")
 FULLWIKI_DENSE_INDEX_PATH = os.path.join(FULLWIKI_INDEX_DIR, "dense.faiss")

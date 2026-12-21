@@ -178,6 +178,8 @@ The reported experiment uses HotpotQA's **FullWiki** setting and the official Oc
 
 The project preserves the source sentence segmentation and 0-based sentence IDs so predicted supporting facts remain compatible with the official HotpotQA evaluator.
 
+The archive's only official host, nlp.stanford.edu, was down in December 2026. With `--mirror`, the build instead downloads [a Hugging Face copy](https://huggingface.co/datasets/LovinYou/enwiki-20171001-pages-meta-current-withlinks-abstracts) of the archive's records, which are unmodified but sorted by page id in one JSON-lines file. The build keeps the corpus only if it has exactly the official 5,233,235 documents and every one of the 66,573 context paragraphs in HotpotQA's dev set is present with identical sentences. The dev paragraphs are an independent check: all 32,670 that v1's runs also saw match v1's corpus exactly. Before adopting the copy, 1,058 of its pages, sampled across the whole file, were compared with the same pages as v1's corpus served them, and all were identical, sentences and page ids alike. The corpus fingerprint (`corpus_sha256`) also matches v1's only if the order of records does, and the build reports whether it does.
+
 The final index contains approximately **5.23 million** Wikipedia intro documents:
 
 - Lucene BM25 through Pyserini/Anserini;
@@ -303,7 +305,7 @@ vLLM pins its own PyTorch, so give it a separate environment, for example `pytho
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/djdhillxn/hotpot/blob/main/notebooks/hotpot_colab.ipynb)
 
-[`notebooks/hotpot_colab.ipynb`](notebooks/hotpot_colab.ipynb) runs the whole experiment on a Colab A100 80 GB with High-RAM. It installs Java 21 and the two environments (`scripts/colab.sh setup`), builds the indexes once and keeps a copy on Google Drive, serves Qwen2.5-7B-Instruct with vLLM, checks retrieval, then runs and compares both systems. The notebook only calls repository code: to change the experiment, change the repository and pull. Results are copied to Drive every 10 minutes, and after a disconnect, rerunning the cells resumes each run. Optional sections rerun the code from before the December changes as a reference, re-cite the v1 runs, and write test-split predictions for the leaderboard.
+[`notebooks/hotpot_colab.ipynb`](notebooks/hotpot_colab.ipynb) runs the whole experiment on a Colab A100 80 GB with High-RAM. It installs Java 21 and the two environments (`scripts/colab.sh setup`), builds the indexes once (from the Hugging Face copy of the Wikipedia archive unless the archive itself is on Drive) and keeps a copy on Google Drive, serves Qwen2.5-7B-Instruct with vLLM, checks retrieval, then runs and compares both systems. The notebook only calls repository code: to change the experiment, change the repository and pull. Results are copied to Drive every 10 minutes, and after a disconnect, rerunning the cells resumes each run. Optional sections rerun the code from before the December changes as a reference, re-cite the v1 runs, and write test-split predictions for the leaderboard.
 
 ## Reproduce on your own GPU machine
 
@@ -319,7 +321,7 @@ Set up the GPU server as described under [Setup](#gpu-server-fullwiki-retrieval-
 python retrieval/build_fullwiki_index.py
 ```
 
-The build verifies the official archive checksum, preserves sentence IDs, builds the Lucene BM25 and FAISS dense indexes, stores every dense embedding for exact search, writes the title map, and writes `indexes/fullwiki/manifest.json`.
+The build downloads the official archive from nlp.stanford.edu, its only official host, unless a copy is already at `FULLWIKI_ARCHIVE_PATH` (default `data/fullwiki/`), and verifies its MD5. When that server is down, add `--mirror` to build from the checked Hugging Face copy described under [Dataset and Retrieval Corpus](#dataset-and-retrieval-corpus). The build preserves sentence IDs, builds the Lucene BM25 and FAISS dense indexes, stores every dense embedding for exact search, writes the title map, and writes `indexes/fullwiki/manifest.json`.
 
 Optional hyperlink-graph infrastructure remains available for separate experiments:
 

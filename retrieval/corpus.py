@@ -9,7 +9,18 @@ from pathlib import Path
 import requests
 from tqdm import tqdm
 
-from config import FULLWIKI_ARCHIVE_MD5, FULLWIKI_ARCHIVE_URL
+from config import (
+    FULLWIKI_ARCHIVE_MD5,
+    FULLWIKI_ARCHIVE_URL,
+    FULLWIKI_CORPUS_DOCUMENTS,
+    FULLWIKI_CORPUS_SHA256,
+    FULLWIKI_MIRROR_FILE,
+    FULLWIKI_MIRROR_REPO,
+    FULLWIKI_MIRROR_REVISION,
+    HOTPOT_DEV_FILE,
+    HOTPOT_DEV_REPO,
+    HOTPOT_DEV_REVISION,
+)
 
 
 def file_md5(path, chunk_size=8 * 1024 * 1024):
@@ -36,21 +47,29 @@ def download_file(url, output_path, expected_md5=None, force=False):
         )
 
     partial_path = output_path.with_suffix(output_path.suffix + ".part")
-    with requests.get(url, stream=True, timeout=(15, 180)) as response:
-        response.raise_for_status()
-        total = int(response.headers.get("content-length", 0))
-        with open(partial_path, "wb") as f, tqdm(
-            total=total if total > 0 else None,
-            unit="B",
-            unit_scale=True,
-            unit_divisor=1024,
-            desc=f"Downloading {output_path.name}",
-        ) as pbar:
-            for chunk in response.iter_content(chunk_size=8 * 1024 * 1024):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                pbar.update(len(chunk))
+    try:
+        with requests.get(url, stream=True, timeout=(15, 180)) as response:
+            response.raise_for_status()
+            total = int(response.headers.get("content-length", 0))
+            with open(partial_path, "wb") as f, tqdm(
+                total=total if total > 0 else None,
+                unit="B",
+                unit_scale=True,
+                unit_divisor=1024,
+                desc=f"Downloading {output_path.name}",
+            ) as pbar:
+                for chunk in response.iter_content(chunk_size=8 * 1024 * 1024):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    pbar.update(len(chunk))
+    except requests.RequestException as exc:
+        checksum = f" (MD5 {expected_md5})" if expected_md5 else ""
+        raise RuntimeError(
+            f"Could not download {url}: {exc}\n"
+            f"If that server is down, put a copy of the file{checksum} at {output_path} "
+            "and run again; the copy's checksum is checked before it is used."
+        ) from None
 
     os.replace(partial_path, output_path)
     if expected_md5:
@@ -86,8 +105,8 @@ def iter_hotpot_intro_records(archive_path):
     """Yield JSON objects from the official HotpotQA intro-paragraph archive.
 
     The released .tar.bz2 has historically contained compressed shards. This reader
-    accepts both compressed and plain members and also falls back to a direct bz2
-    JSON-lines stream for mirrors that repack the same data.
+    accepts both compressed and plain members, and also reads copies that repack the
+    same records as one JSON-lines file, plain or bz2-compressed.
     """
     archive_path = str(archive_path)
     try:
@@ -103,15 +122,8 @@ def iter_hotpot_intro_records(archive_path):
     except tarfile.ReadError:
         pass
 
-    with bz2.open(archive_path, mode="rt", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
+    with open(archive_path, "rb") as f:
+        yield from _iter_json_lines_from_binary(f)
 
 
 def _flatten_sentences(raw_text):
@@ -223,6 +235,99 @@ def prepare_jsonl_corpus(
     }
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)
+    return manifest
+
+
+def dev_paragraphs(path=None):
+    """title -> sentences for the 66,573 context paragraphs of HotpotQA's FullWiki dev set.
+
+    They come from the official archive: every one that v1's runs also saw matched its
+    corpus page exactly (32,670 pages), so they check a corpus built any other way.
+    """
+    import pyarrow.parquet as pq
+
+    if path is None:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(HOTPOT_DEV_REPO, HOTPOT_DEV_FILE, repo_type="dataset", revision=HOTPOT_DEV_REVISION)
+    pages = {}
+    for context in pq.read_table(path, columns=["context"]).column("context").to_pylist():
+        for title, sentences in zip(context["title"], context["sentences"]):
+            pages.setdefault(title, list(sentences))
+    return pages
+
+
+def check_against_dev_paragraphs(corpus_dir, pages):
+    """Find each dev paragraph's page in a prepared corpus and compare their sentences."""
+    found, different = set(), []
+    for shard in sorted(Path(corpus_dir).glob("part-*.jsonl")):
+        with open(shard, encoding="utf-8") as f:
+            for line in f:
+                record = json.loads(line)
+                sentences = pages.get(record["title"])
+                if sentences is not None:
+                    found.add(record["title"])
+                    if record["sentences"] != sentences:
+                        different.append(record["title"])
+    return {"checked": len(pages), "missing": sorted(set(pages) - found), "different": different}
+
+
+def verify_copy(manifest, corpus_dir, pages=None):
+    """Keep a corpus built from a copy of the archive only if it is the official corpus.
+
+    It needs the official document count, and every HotpotQA dev paragraph present with
+    identical sentences. Its fingerprint matches v1's as well if the copy kept the
+    archive's order of records; the result says whether it did.
+    """
+    problems = []
+    if manifest["document_count"] != FULLWIKI_CORPUS_DOCUMENTS:
+        problems.append(f"{manifest['document_count']:,} documents instead of {FULLWIKI_CORPUS_DOCUMENTS:,}")
+    else:
+        dev = check_against_dev_paragraphs(corpus_dir, dev_paragraphs() if pages is None else pages)
+        if dev["missing"] or dev["different"]:
+            problems.append(
+                f"of {dev['checked']:,} HotpotQA dev paragraphs, {len(dev['missing']):,} are missing and "
+                f"{len(dev['different']):,} differ (e.g. {(dev['missing'] + dev['different'])[:3]})"
+            )
+    manifest_path = Path(corpus_dir) / "corpus_manifest.json"
+    if problems:
+        manifest_path.unlink(missing_ok=True)  # so a later build cannot reuse this corpus
+        raise RuntimeError("This copy does not give the official corpus: " + "; ".join(problems) + ".")
+    manifest["verified_against_official"] = {
+        "document_count": FULLWIKI_CORPUS_DOCUMENTS,
+        "hotpotqa_dev_paragraphs_identical": dev["checked"],
+        "corpus_sha256_matches_v1": manifest["corpus_sha256"] == FULLWIKI_CORPUS_SHA256,
+    }
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, ensure_ascii=False)
+    return manifest
+
+
+def download_mirror(data_dir):
+    """The Hugging Face copy of the archive's records: one 11.5 GB JSON-lines file."""
+    from huggingface_hub import hf_hub_download
+
+    return hf_hub_download(
+        FULLWIKI_MIRROR_REPO, FULLWIKI_MIRROR_FILE, repo_type="dataset",
+        revision=FULLWIKI_MIRROR_REVISION, local_dir=data_dir,
+    )
+
+
+def ensure_mirror_corpus(corpus_dir, data_dir, force_prepare=False):
+    """Build the corpus from the Hugging Face copy, then check it against the official corpus."""
+    manifest = prepare_jsonl_corpus(download_mirror(data_dir), corpus_dir, force=force_prepare)
+    manifest["source"] = f"huggingface.co/datasets/{FULLWIKI_MIRROR_REPO}@{FULLWIKI_MIRROR_REVISION}"
+    manifest = verify_copy(manifest, corpus_dir)
+    check = manifest["verified_against_official"]
+    order = (
+        "yes: byte-identical to v1's corpus, order included" if check["corpus_sha256_matches_v1"]
+        else "no: this copy is sorted by page id, while v1 read the archive in its stored order"
+    )
+    print(
+        f"Checked against the official corpus: {manifest['document_count']:,} documents and all "
+        f"{check['hotpotqa_dev_paragraphs_identical']:,} HotpotQA dev paragraphs identical. "
+        f"Fingerprint matches v1's: {order}."
+    )
     return manifest
 
 
