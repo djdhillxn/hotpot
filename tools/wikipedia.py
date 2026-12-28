@@ -1,101 +1,56 @@
 import requests
 from config import WIKIPEDIA_USER_AGENT
 
+WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
+
+
 class WikipediaToolSet:
+    """Live Wikipedia: a search opens the best-matching article and shows its lead section.
+
+    Today's text has no HotpotQA sentence IDs, so last_result names the page without
+    sentences: these runs have no citations to score, no citation step and no voting.
+    """
+
     def __init__(self, user_agent=WIKIPEDIA_USER_AGENT):
-        self.user_agent = user_agent
         self.session = requests.Session()
-        self.session.headers.update({"User-Agent": self.user_agent})
-        
-        self.current_page_title = None
-        self.current_page_paragraphs = []
-        self.visited_pages = set()
-
-    def search(self, query):
-        query = query.strip().strip("'\"")
-        if not query:
-            return "Observation: Search query cannot be empty."
-
-        search_url = "https://en.wikipedia.org/w/api.php"
-        search_params = {
-            "action": "query",
-            "list": "search",
-            "srsearch": query,
-            "format": "json",
-            "srlimit": 5,
-        }
-
-        try:
-            resp = self.session.get(search_url, params=search_params, timeout=10)
-            resp.raise_for_status()
-            data = resp.json()
-
-            results = data.get("query", {}).get("search", [])
-            if not results:
-                return f"Observation: Could not find any Wikipedia page for '{query}'."
-
-            target_title = results[0]["title"]
-
-            extract_params = {
-                "action": "query",
-                "prop": "extracts",
-                "titles": target_title,
-                "explaintext": True,
-                "format": "json",
-                "redirects": True,
-            }
-            page_resp = self.session.get(search_url, params=extract_params, timeout=10)
-            page_resp.raise_for_status()
-            pages_data = page_resp.json().get("query", {}).get("pages", {})
-
-            page_info = next(iter(pages_data.values()), {})
-            if "missing" in page_info:
-                titles = [r["title"] for r in results]
-                return f"Observation: Could not find exact page '{query}'. Similar pages: {titles}"
-
-            full_text = page_info.get("extract", "")
-            resolved_title = page_info.get("title", target_title)
-
-            raw_paragraphs = [p.strip() for p in full_text.split("\n\n") if p.strip()]
-            self.current_page_title = resolved_title
-            self.current_page_paragraphs = raw_paragraphs
-            self.visited_pages.add(resolved_title)
-
-            lead_summary = raw_paragraphs[0] if raw_paragraphs else "Page is empty."
-            if len(lead_summary) > 800:
-                lead_summary = lead_summary[:800] + "..."
-
-            return f"Observation: Loaded [{resolved_title}]: {lead_summary}"
-
-        except Exception as e:
-            return f"Observation: Error searching Wikipedia for '{query}': {str(e)}"
-
-    def lookup(self, keyword):
-        keyword = keyword.strip().strip("'\"")
-        if not self.current_page_title or not self.current_page_paragraphs:
-            return "Observation: No Wikipedia page currently loaded. Perform a `search` first."
-
-        if not keyword:
-            return "Observation: Lookup keyword cannot be empty."
-
-        matches = []
-        keyword_lower = keyword.lower()
-
-        for p in self.current_page_paragraphs:
-            if keyword_lower in p.lower():
-                matches.append(p)
-                if len(matches) >= 3:
-                    break
-
-        if matches:
-            combined = "\n\n".join(matches)
-            if len(combined) > 1000:
-                combined = combined[:1000] + "..."
-            return f"Observation: Found matches for '{keyword}' in [{self.current_page_title}]:\n{combined}"
-        else:
-            return f"Observation: Could not find '{keyword}' in [{self.current_page_title}]."
+        self.session.headers.update({"User-Agent": user_agent})
+        self.reset()
 
     def reset(self):
         self.current_page_title = None
-        self.current_page_paragraphs = []
-        self.visited_pages.clear()
+        self.last_result = None
+
+    def _query(self, **params):
+        params.update(action="query", format="json")
+        response = self.session.get(WIKIPEDIA_API, params=params, timeout=10)
+        response.raise_for_status()
+        return response.json().get("query", {})
+
+    def search(self, query):
+        self.last_result = None
+        query = query.strip().strip("'\"")
+        if not query:
+            return "Observation: Search query cannot be empty."
+        try:
+            results = self._query(list="search", srsearch=query, srlimit=5).get("search", [])
+            if not results:
+                return f"Observation: Could not find any Wikipedia page for '{query}'."
+            pages = self._query(
+                prop="extracts", titles=results[0]["title"], exintro=True, explaintext=True, redirects=True
+            ).get("pages", {})
+        except (requests.RequestException, ValueError) as exc:
+            return f"Observation: Error searching Wikipedia for '{query}': {exc}"
+
+        page = next(iter(pages.values()), {})
+        if not page or "missing" in page:
+            titles = [result["title"] for result in results]
+            return f"Observation: Could not find exact page '{query}'. Similar pages: {titles}"
+        title = page.get("title", results[0]["title"])
+        self.current_page_title = title
+        self.last_result = {
+            "action": "search",
+            "query": query,
+            "status": "loaded",
+            "hits": [{"title": title, "sentences": []}],
+        }
+        return f"Observation: Loaded [{title}]: {page.get('extract', '').strip() or 'Page is empty.'}"

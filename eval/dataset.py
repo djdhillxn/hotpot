@@ -1,3 +1,5 @@
+import hashlib
+
 import requests
 from config import HOTPOT_DATA_URLS
 
@@ -133,13 +135,25 @@ def normalize_hf_item(item, idx):
     }
 
 
+def training_sample_order(ids, levels):
+    """Row numbers of the training questions used to compare variants, in a fixed order.
+
+    Only "hard" questions, the level of every dev and test question, sorted by the MD5 of
+    their id. That needs no seed, gives the same questions from either source, and makes a
+    smaller sample the start of a larger one.
+    """
+    hard = [row for row, level in enumerate(levels) if level == "hard"]
+    return sorted(hard, key=lambda row: hashlib.md5(ids[row].encode("utf-8")).hexdigest())
+
+
 def load_hotpot_dataset(num_samples=None, source="sample", split="validation"):
     """Load HotpotQA FullWiki questions.
 
     source="sample" returns the built-in smoke-test questions. "huggingface" and
     "official_json" load the requested split, from HuggingFace first and then the
     official JSON file. If neither works this raises instead of quietly evaluating
-    the sample questions. The test split has no answers or supporting facts.
+    the sample questions. The test split has no answers or supporting facts; the train
+    split holds only its hard questions, in training_sample_order().
     """
     if source == "sample":
         return list(SAMPLE_HOTPOT_QUESTIONS[:num_samples] if num_samples else SAMPLE_HOTPOT_QUESTIONS)
@@ -153,6 +167,8 @@ def load_hotpot_dataset(num_samples=None, source="sample", split="validation"):
         print(f"Loading the HotpotQA FullWiki {split} split via HuggingFace ('hotpotqa/hotpot_qa')...")
         from datasets import load_dataset
         dataset = load_dataset("hotpotqa/hotpot_qa", "fullwiki", split=split)
+        if split == "train":
+            dataset = dataset.select(training_sample_order(dataset["id"][:], dataset["level"][:]))
         samples = []
         for i, item in enumerate(dataset):
             if num_samples and i >= num_samples:
@@ -170,6 +186,9 @@ def load_hotpot_dataset(num_samples=None, source="sample", split="validation"):
         resp = requests.get(url, timeout=60)
         resp.raise_for_status()
         data = resp.json()
+        if split == "train":
+            order = training_sample_order([row["_id"] for row in data], [row["level"] for row in data])
+            data = [data[row] for row in order]
         if num_samples:
             data = data[:num_samples]
         print(f"Loaded {len(data)} questions from the official HotpotQA JSON.")

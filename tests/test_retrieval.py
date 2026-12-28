@@ -9,9 +9,8 @@ import pytest
 from retrieval import corpus
 from retrieval.corpus import iter_hotpot_intro_records, normalize_intro_record
 from retrieval.fullwiki_retriever import (
-    FullWikiRerankedBaselineRetriever,
-    FullWikiRetriever,
     FullWikiSearchBackend,
+    FullWikiSession,
     reciprocal_rank_fusion,
 )
 
@@ -102,7 +101,7 @@ class RecordingReranker:
         return {"model": "recording-reranker", "device": "cpu"}
 
 
-def test_backend_page_stage_uses_one_full_intro_pair_and_sentence_stage_scores_all_nonempty_ids():
+def test_backend_scores_each_page_once_on_its_full_intro():
     backend = FullWikiSearchBackend.__new__(FullWikiSearchBackend)
     backend.local_reranker = RecordingReranker()
 
@@ -117,15 +116,6 @@ def test_backend_page_stage_uses_one_full_intro_pair_and_sentence_stage_scores_a
     assert len(page_pairs) == 2
     assert "Opening. Middle. Final evidence." in page_pairs[0][1]
     assert page_pairs[0][1].startswith("First\n")
-
-    scores_by_doc, _, pair_count = backend.score_document_sentences(
-        "Question context", [documents[0]]
-    )
-    sentence_pairs = backend.local_reranker.calls[1]
-    assert pair_count == 3
-    assert len(sentence_pairs) == 3
-    assert set(scores_by_doc["1"]) == {0, 2, 3}
-    assert sentence_pairs[-1][1] == "First: Final evidence."
 
 
 def test_shared_backend_hybrid_search_hydrates_only_requested_top_k():
@@ -161,26 +151,26 @@ def test_shared_backend_hybrid_search_hydrates_only_requested_top_k():
     assert result["top_k"] == 2
 
 
-class LocalRerankBackend:
-    def __init__(self, searches, page_scores, sentence_scores=None, exact_docs=None):
+class PageBackend:
+    """First-stage results, reranker scores, titles and links from small tables."""
+
+    def __init__(self, searches, page_scores, exact_docs=None, links=None):
         self.searches = searches
-        self.page_scores = page_scores
-        self.sentence_scores = sentence_scores or {}
-        self.exact_docs = {str(k).lower(): dict(v) for k, v in (exact_docs or {}).items()}
+        self.page_scores = page_scores  # {(what the reranker was asked, doc_id): score}
+        self.exact_docs = {str(title).lower(): dict(doc) for title, doc in (exact_docs or {}).items()}
+        self.links = links or {}
         self.calls = []
         self.page_stage_calls = []
-        self.sentence_stage_calls = []
         self.local_reranker = RecordingReranker()
 
     def search(self, query, top_k=1):
         self.calls.append(query)
-        hits = [dict(hit) for hit in self.searches[query]][:top_k]
         return {
             "query": query,
             "mode": "hybrid",
             "candidate_k": 50,
             "top_k": top_k,
-            "hits": hits,
+            "hits": [dict(hit) for hit in self.searches[query]][:top_k],
             "latency_ms": {"bm25": 1.0, "dense": 2.0, "fusion": 0.1, "total": 2.1},
         }
 
@@ -188,461 +178,190 @@ class LocalRerankBackend:
         doc = self.exact_docs.get(str(title).strip().lower())
         return dict(doc) if doc else None
 
+    def get_outgoing_edges(self, title):
+        return [
+            {"source_title": title, "source_sent_id": 0, "anchor_text": target, "target_title": target}
+            for target in self.links.get(title, [])
+        ]
+
+    def get_target_outdegree(self, title):
+        return 1
+
     def score_page_documents(self, query_context, documents):
         documents = list(documents)
-        self.page_stage_calls.append({
-            "query_context": query_context,
-            "doc_ids": [str(doc["doc_id"]) for doc in documents],
-        })
-        scores = [float(self.page_scores[(query_context, str(doc["doc_id"]))]) for doc in documents]
-        return scores, 0.001, 0
-
-    def score_document_sentences(self, query_context, documents):
-        documents = list(documents)
-        call = {
-            "query_context": query_context,
-            "doc_ids": [str(doc["doc_id"]) for doc in documents],
-            "sent_ids": {},
-        }
-        output = {}
-        pair_count = 0
-        for document in documents:
-            doc_id = str(document["doc_id"])
-            output[doc_id] = {}
-            call["sent_ids"][doc_id] = []
-            for sent_id, text in enumerate(document.get("sentences", [])):
-                if not str(text).strip():
-                    continue
-                score = self.sentence_scores.get(
-                    (query_context, doc_id, sent_id),
-                    1000.0 - (100.0 * int(document.get("rank", 1))) - sent_id,
-                )
-                output[doc_id][sent_id] = float(score)
-                call["sent_ids"][doc_id].append(sent_id)
-                pair_count += 1
-        self.sentence_stage_calls.append(call)
-        return output, 0.002, pair_count
+        self.page_stage_calls.append((query_context, [doc["doc_id"] for doc in documents]))
+        return [float(self.page_scores[(query_context, doc["doc_id"])]) for doc in documents], 0.001, 0
 
 
-def _query_context(question, search):
-    if " ".join(question.lower().split()) == " ".join(search.lower().split()):
-        return question
+def _context(question, search):
     return f"Question: {question}\nCurrent search: {search}"
 
 
-def test_reranked_baseline_scores_fifteen_pages_and_exposes_complete_top_seven_only():
+def _numbered_pages(count):
+    return [_hit(i, f"Doc {i}", [f"Doc {i} opening.", "", f"Doc {i} ending."], i) for i in range(1, count + 1)]
+
+
+def test_the_questions_own_search_gives_both_systems_the_same_whole_pages():
     question = "Which pages answer the question?"
-    hits = [
-        _hit(
-            str(i),
-            f"Doc {i}",
-            [f"Doc {i} opening.", "", f"Doc {i} final evidence."],
-            i,
-        )
-        for i in range(1, 16)
-    ]
-    page_scores = {
-        (question, str(i)): float(i)
-        for i in range(1, 16)
-    }
-    backend = LocalRerankBackend({question: hits}, page_scores)
-    retriever = FullWikiRerankedBaselineRetriever(
-        backend,
-        rerank_top_k=15,
-        output_top_k=7,
+    backend = PageBackend(
+        {question: _numbered_pages(20)}, {(question, str(i)): float(i) for i in range(1, 21)}
     )
+    baseline = FullWikiSession(backend, question, rerank_top_k=15, question_top_k=7, pages_per_search=0)
+    agent = FullWikiSession(backend, question, rerank_top_k=15, question_top_k=7, pages_per_search=3)
+    baseline_text, agent_text = baseline.search(question), agent.search(question)
 
-    observation = retriever.search(question)
+    # 15 candidates scored once each against the question alone; the best 7 shown whole.
+    expected_call = (question, [str(i) for i in range(1, 16)])
+    assert backend.page_stage_calls == [expected_call, expected_call]
+    best = [f"Doc {i}" for i in range(15, 8, -1)]
+    assert baseline.visited_pages == agent.visited_pages == best
+    assert baseline.last_result["hits"] == agent.last_result["hits"]
+    assert baseline.last_result["local_page_pair_count"] == 15
+    assert [page["title"] for page in baseline.last_result["local_reranked_hits"]][:2] == ["Doc 15", "Doc 14"]
 
-    assert len(backend.page_stage_calls) == 1
-    assert backend.page_stage_calls[0]["doc_ids"] == [str(i) for i in range(1, 16)]
-    assert backend.sentence_stage_calls == []
-    assert retriever.visited_pages == [
-        "Doc 15", "Doc 14", "Doc 13", "Doc 12", "Doc 11", "Doc 10", "Doc 9"
-    ]
-    assert len(retriever.last_result["hits"]) == 7
-    assert len(retriever.last_result["local_reranked_hits"]) == 15
-    assert retriever.last_result["local_page_pair_count"] == 15
-    assert retriever.last_result["local_sentence_pair_count"] == 0
-    assert retriever.last_result["sentence_reranker_enabled"] is False
-    assert retriever.last_result["hits"][0]["sentences"] == [
-        {"sent_id": 0, "text": "Doc 15 opening."},
-        {"sent_id": 2, "text": "Doc 15 final evidence."},
-    ]
-    assert "[Doc 15 | sent 2] Doc 15 final evidence." in observation
-    assert "[Doc 9 | sent 2] Doc 9 final evidence." in observation
-    assert "Doc 8" not in observation
-
-
-def test_sessions_return_full_intros_of_pages_they_showed_for_the_citation_step():
-    question = 'Who did "Weird Al" Yankovic parody?'
-    hits = [
-        _hit("1", '"Weird Al" Yankovic', ["Alfred Yankovic is a musician.", "", "He parodies songs."], 1),
-        _hit("2", "Parody music", ["Parody music imitates songs."], 2),
-    ]
-    backend = LocalRerankBackend(
-        {question: hits},
-        {(question, "1"): 2.0, (question, "2"): 1.0},
-        exact_docs={"Michael Jackson": {"title": "Michael Jackson", "sentences": ["He sang."]}},
+    # Same page text under different headers. A blank sentence is skipped but keeps its ID.
+    header, _, pages = baseline_text.partition("\n")
+    assert header == "Observation: Single-pass FullWiki context with 7 page-reranked documents."
+    assert agent_text == f"Observation: The best pages for the question itself:\n{pages}"
+    assert pages.startswith(
+        "Retrieved document 1: Doc 15\n[Doc 15 | sent 0] Doc 15 opening.\n[Doc 15 | sent 2] Doc 15 ending."
+        "\n\nRetrieved document 2: Doc 14\n"
     )
-    baseline = FullWikiRerankedBaselineRetriever(backend, rerank_top_k=2, output_top_k=2)
-    react = FullWikiRetriever(backend, search_top_k=2, local_rerank_page_count=2, question=question)
-    for session in (baseline, react):
-        session.search(question)
-        # A blank sentence keeps its slot, so list positions stay HotpotQA sent_ids.
-        assert session.page_sentences('"Weird Al" Yankovic') == [
-            "Alfred Yankovic is a musician.", "", "He parodies songs.",
-        ]
-        assert session.page_sentences("Michael Jackson") == ["He sang."]  # not fetched: title lookup
-        assert session.page_sentences("No such page") is None
-        session.reset()
-        assert session.page_sentences('"Weird Al" Yankovic') is None
+    assert "Doc 8" not in pages
 
 
-def test_local_page_reranking_is_query_local_and_old_memory_cannot_hijack_current_page():
+def test_later_searches_show_only_their_best_new_pages():
     question = "Who connects the two facts?"
-    first_hits = [
-        _hit("1", "Old Winner", ["Old evidence."], 1),
-        _hit("2", "Other", ["Other evidence."], 2),
-    ]
-    second_hits = [
-        _hit("1", "Old Winner", ["Old evidence."], 1),
-        _hit("3", "New Winner", ["New evidence."], 2),
-    ]
-    q1 = _query_context(question, "first bridge")
-    q2 = _query_context(question, "second bridge")
-    page_scores = {
-        (q1, "1"): 100.0,
-        (q1, "2"): 1.0,
-        (q2, "1"): -5.0,
-        (q2, "3"): 8.0,
-    }
-    backend = LocalRerankBackend(
-        {"first bridge": first_hits, "second bridge": second_hits}, page_scores
+    context = _context(question, "second bridge")
+    backend = PageBackend(
+        {
+            question: [_hit(1, "Old Winner", ["Old."], 1), _hit(2, "Other", ["Other."], 2)],
+            "second bridge": [
+                _hit(1, "Old Winner", ["Old."], 1), _hit(3, "Third", ["Third."], 2),
+                _hit(4, "New Winner", ["New."], 3), _hit(5, "Fifth", ["Fifth."], 4),
+            ],
+        },
+        {
+            (question, "1"): 100.0, (question, "2"): 1.0,
+            (context, "1"): 7.0, (context, "3"): 6.0, (context, "4"): 9.0, (context, "5"): 5.0,
+        },
     )
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=2,
-        local_rerank_page_count=2,
-        question=question,
-        max_evidence_snippets=12,
-        max_evidence_chars=6000,
+    session = FullWikiSession(backend, question, question_top_k=2, pages_per_search=2)
+    session.search(question)
+    text = session.search("second bridge")
+
+    # A later search is scored against the question and the search together, and scores from
+    # an earlier search (Old Winner's 100) never carry over.
+    assert backend.page_stage_calls[1] == (context, ["1", "3", "4", "5"])
+    assert session.current_page_title == "New Winner"
+    assert session.visited_pages == ["Old Winner", "Other", "New Winner", "Third"]
+    assert text == (
+        "Observation: New pages for 'second bridge' (already shown above: Old Winner):\n"
+        "Retrieved document 3: New Winner\n[New Winner | sent 0] New.\n\n"
+        "Retrieved document 4: Third\n[Third | sent 0] Third."
     )
+    result = session.last_result
+    assert [hit["title"] for hit in result["hits"]] == ["New Winner", "Third"]
+    assert result["shown_before"] == ["Old Winner"]
+    assert result["current_page_is_exact_title"] is False
 
-    retriever.search("first bridge")
-    assert retriever.current_page_title == "Old Winner"
-
-    retriever.search("second bridge")
-    assert retriever.current_page_title == "New Winner"
-    assert retriever.last_result["current_page_selection_reason"] == "local_rerank"
-    assert retriever.last_result["current_page_local_rank"] == 1
-    assert retriever.last_result["local_reranked_hits"][0]["title"] == "New Winner"
-    assert len(retriever._evidence_archive["1"]["search_history"]) == 2
-    assert "reranker_score" not in retriever._evidence_archive["1"]
+    # Asked again, the same search would go on to its next page, then have nothing new.
+    assert session.search("second bridge").startswith("Observation: New pages for 'second bridge'")
+    assert session.visited_pages[-1] == "Fifth"
+    assert session.search("second bridge") == (
+        "Observation: No new pages for 'second bridge'; already shown above: New Winner; Old Winner."
+    )
+    assert session.last_result["hits"] == [] and session.last_result["status"] == "loaded"
 
 
-def test_fifteen_hydrated_pages_produce_fifteen_page_pairs_and_only_four_sentence_pages():
+def test_the_page_with_the_searched_title_comes_first_within_the_pair_budget():
     question = "Question"
-    search = "broad search"
-    context = _query_context(question, search)
-    hits = [
-        _hit(str(i), f"Doc {i}", [f"Doc {i} sentence 0.", f"Doc {i} sentence 1."], i)
-        for i in range(1, 16)
-    ]
-    # Reverse retrieval order: doc 15 should become local rank 1.
-    page_scores = {(context, str(i)): float(i) for i in range(1, 16)}
-    backend = LocalRerankBackend({search: hits}, page_scores)
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=15,
-        local_rerank_page_count=4,
-        question=question,
+    context = _context(question, '"Exact" Page')
+    exact = {"doc_id": "99", "title": '"Exact" Page', "sentences": ["Exact sentence."]}
+    scores = {(context, str(i)): float(20 - i) for i in range(1, 16)}
+    scores[(context, "99")] = -100.0
+
+    # Not among the candidates: it takes the last one's place, so 15 pairs stay 15.
+    backend = PageBackend({'Exact" Page': _numbered_pages(15)}, {}, exact_docs={'Exact" Page': exact})
+    backend.page_scores = {(_context(question, 'Exact" Page'), doc): s for (_, doc), s in scores.items()}
+    session = FullWikiSession(backend, question, rerank_top_k=15, pages_per_search=2)
+    session.search('"Exact" Page')
+    assert backend.page_stage_calls[0][1] == [str(i) for i in range(1, 15)] + ["99"]
+    assert session.last_result["exact_title_injected"] is True
+    assert session.last_result["local_page_pair_count"] == 15
+    assert session.last_result["current_page_is_exact_title"] is True
+    assert session.visited_pages == ['"Exact" Page', "Doc 1"]
+    assert session.last_result["local_reranked_hits"][-1]["title"] == '"Exact" Page'  # its rank is unchanged
+
+    # Already among the candidates: nothing is injected.
+    backend.searches['Exact" Page'] = [_hit(1, "Doc 1", ["One."], 1), _hit(99, '"Exact" Page', ["Exact."], 2)]
+    session.reset()
+    session.search('"Exact" Page')
+    assert session.last_result["exact_title_injected"] is False
+    assert session.visited_pages == ['"Exact" Page', "Doc 1"]
+
+
+def test_empty_and_fruitless_searches():
+    backend = PageBackend({"nothing": []}, {})
+    session = FullWikiSession(backend, "Question")
+    assert session.search("nothing") == "Observation: FullWiki retrieval found no document for 'nothing'."
+    assert session.last_result["status"] == "not_found" and session.last_result["hits"] == []
+    assert session.search(" '' ") == "Observation: Search query cannot be empty."
+    assert session.last_result is None and backend.calls == ["nothing"]
+
+
+def test_sessions_return_full_intros_of_pages_for_the_citation_step():
+    question = 'Who did "Weird Al" Yankovic parody?'
+    backend = PageBackend(
+        {question: [_hit(1, '"Weird Al" Yankovic', ["Alfred Yankovic is a musician.", "", "He parodies songs."])]},
+        {(question, "1"): 2.0},
+        exact_docs={"Michael Jackson": {"doc_id": "7", "title": "Michael Jackson", "sentences": ["He sang."]}},
     )
+    session = FullWikiSession(backend, question)
+    session.search(question)
+    # A blank sentence keeps its slot, so list positions stay HotpotQA sent_ids.
+    assert session.page_sentences('"Weird Al" Yankovic') == ["Alfred Yankovic is a musician.", "", "He parodies songs."]
+    assert session.page_sentences("Michael Jackson") == ["He sang."]  # not shown: title lookup
+    assert session.page_sentences("No such page") is None
+    assert session.find_page("michael jackson") == {"title": "Michael Jackson", "sentences": ["He sang."]}
+    assert session.find_page("No such page") is None
+    session.reset()
+    assert session.page_sentences('"Weird Al" Yankovic') is None and session.visited_pages == []
 
-    retriever.search(search)
 
-    assert backend.page_stage_calls[0]["doc_ids"] == [str(i) for i in range(1, 16)]
-    assert retriever.last_result["local_page_pair_count"] == 15
-    assert backend.sentence_stage_calls[0]["doc_ids"] == ["15", "14", "13", "12"]
-    assert len(retriever.last_result["sentence_rerank_pages"]) == 4
-    assert retriever.current_page_title == "Doc 15"
-
-
-def test_sentence_stage_scores_last_sentence_and_preserves_blank_sentence_ids():
-    question = "Question"
-    search = "find evidence"
-    context = _query_context(question, search)
-    hits = [
-        _hit("1", "Page One", ["First.", "", "Third.", "", "Evidence is last."], 1),
-        _hit("2", "Page Two", ["A."], 2),
-        _hit("3", "Page Three", ["B."], 3),
-        _hit("4", "Page Four", ["C."], 4),
-        _hit("5", "Page Five", ["Should not be sentence-scored."], 5),
-    ]
-    page_scores = {(context, str(i)): float(10 - i) for i in range(1, 6)}
-    backend = LocalRerankBackend({search: hits}, page_scores)
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=5,
-        local_rerank_page_count=4,
-        question=question,
+def test_graph_expansion_offers_pages_linked_from_the_pages_in_focus():
+    question = "Where was the director of Sinister born?"
+    search = "director of Sinister"
+    derrickson = {"doc_id": "50", "title": "Scott Derrickson", "sentences": ["He was born in Denver."]}
+    backend = PageBackend(
+        {question: [_hit(1, "Sinister (film)", ["Scott Derrickson directed it."])], search: _numbered_pages(4)[1:]},
+        {
+            (question, "1"): 1.0, (_context(question, search), "50"): 9.0,
+            **{(_context(question, search), str(i)): 1.0 for i in range(2, 5)},
+        },
+        exact_docs={"Scott Derrickson": derrickson},
+        links={"Sinister (film)": ["Scott Derrickson", "Sinister (film)", "No such page"]},
     )
-
-    retriever.search(search)
-    call = backend.sentence_stage_calls[0]
-
-    assert call["doc_ids"] == ["1", "2", "3", "4"]
-    assert call["sent_ids"]["1"] == [0, 2, 4]
-    assert 4 in retriever._evidence_archive["1"]["latest_sentence_scores"]
-    assert "5" not in call["sent_ids"]
-
-
-def test_sentence_scores_never_reorder_page_ranking():
-    question = "Question"
-    search = "search"
-    context = _query_context(question, search)
-    hits = [
-        _hit("1", "Page One", ["Moderate sentence."], 1),
-        _hit("2", "Page Two", ["Spectacular sentence."], 2),
-        _hit("3", "Page Three", ["Other."], 3),
-        _hit("4", "Page Four", ["Other."], 4),
-    ]
-    page_scores = {
-        (context, "1"): 9.0,
-        (context, "2"): 8.0,
-        (context, "3"): 7.0,
-        (context, "4"): 6.0,
-    }
-    sentence_scores = {
-        (context, "1", 0): -100.0,
-        (context, "2", 0): 10000.0,
-    }
-    backend = LocalRerankBackend({search: hits}, page_scores, sentence_scores=sentence_scores)
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=4,
-        local_rerank_page_count=4,
-        question=question,
+    session = FullWikiSession(
+        backend, question, rerank_top_k=3, question_top_k=1, pages_per_search=1, use_graph_expansion=True
     )
-
-    retriever.search(search)
-
-    assert retriever.current_page_title == "Page One"
-    assert [row["title"] for row in retriever.last_result["local_reranked_hits"]] == [
-        "Page One", "Page Two", "Page Three", "Page Four"
-    ]
-
-
-def test_exact_title_page_is_current_and_is_included_in_four_sentence_pages_without_reordering_pages():
-    question = "Question"
-    search = "Exact Page"
-    context = _query_context(question, search)
-    hits = [
-        _hit("1", "High One", ["A."], 1),
-        _hit("2", "High Two", ["B."], 2),
-        _hit("3", "High Three", ["C."], 3),
-        _hit("4", "High Four", ["D."], 4),
-        _hit("5", "Exact Page", ["Exact evidence."], 5),
-    ]
-    page_scores = {
-        (context, "1"): 10.0,
-        (context, "2"): 9.0,
-        (context, "3"): 8.0,
-        (context, "4"): 7.0,
-        (context, "5"): 1.0,
-    }
-    backend = LocalRerankBackend({search: hits}, page_scores)
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=5,
-        local_rerank_page_count=4,
-        question=question,
-    )
-
-    retriever.search(search)
-
-    assert retriever.current_page_title == "Exact Page"
-    assert retriever.last_result["current_page_selection_reason"] == "exact_title"
-    assert retriever.last_result["current_page_local_rank"] == 5
-    assert [row["title"] for row in retriever.last_result["local_reranked_hits"]][:4] == [
-        "High One", "High Two", "High Three", "High Four"
-    ]
-    assert backend.sentence_stage_calls[0]["doc_ids"] == ["5", "1", "2", "3"]
+    session.search(question)
+    assert session.last_result["graph_expansion_info"] == []  # the question's own search stays the same
+    session.search(search)
+    assert backend.page_stage_calls[1][1] == ["2", "3", "50"]  # in place of the last candidate
+    assert session.visited_pages == ["Sinister (film)", "Scott Derrickson"]
+    assert [link["target_title"] for link in session.last_result["graph_expansion_info"]] == ["Scott Derrickson"]
 
 
-def test_exact_title_injection_replaces_tail_and_keeps_page_pair_budget_fixed():
-    question = "Question"
-    search = "Exact Page"
-    context = _query_context(question, search)
-    hits = [_hit(str(i), f"Doc {i}", [f"Sentence {i}."], i) for i in range(1, 16)]
-    exact = _hit("99", "Exact Page", ["Exact sentence."], 99)
-    page_scores = {(context, str(i)): float(20 - i) for i in range(1, 16)}
-    page_scores[(context, "99")] = -100.0
-    backend = LocalRerankBackend(
-        {search: hits}, page_scores, exact_docs={"Exact Page": exact}
-    )
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=15,
-        local_rerank_page_count=4,
-        question=question,
-    )
-
-    retriever.search(search)
-
-    assert retriever.last_result["exact_title_injected"] is True
-    assert retriever.last_result["local_page_pair_count"] == 15
-    assert "15" not in backend.page_stage_calls[0]["doc_ids"]
-    assert "99" in backend.page_stage_calls[0]["doc_ids"]
-    assert retriever.current_page_title == "Exact Page"
-
-
-def test_snippet_memory_is_bounded_without_per_document_quota_and_without_cross_query_raw_score_ordering():
-    question = "Question"
-    search = "search"
-    context = _query_context(question, search)
-    hits = [
-        _hit("1", "Dense Evidence", [f"Evidence {i}." for i in range(10)], 1),
-        _hit("2", "Second", ["Second evidence."], 2),
-        _hit("3", "Third", ["Third evidence."], 3),
-        _hit("4", "Fourth", ["Fourth evidence."], 4),
-    ]
-    page_scores = {(context, str(i)): float(5 - i) for i in range(1, 5)}
-    sentence_scores = {}
-    for i in range(10):
-        sentence_scores[(context, "1", i)] = 1000.0 - i
-    sentence_scores[(context, "2", 0)] = 5.0
-    sentence_scores[(context, "3", 0)] = 4.0
-    sentence_scores[(context, "4", 0)] = 3.0
-
-    backend = LocalRerankBackend(
-        {search: hits}, page_scores, sentence_scores=sentence_scores
-    )
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=4,
-        local_rerank_page_count=4,
-        question=question,
-        max_evidence_snippets=6,
-        max_evidence_chars=300,
-    )
-
-    retriever.search(search)
-    memory = retriever.active_memory_snapshot()
-
-    assert len(memory) <= 6
-    assert len(retriever.render_active_evidence()) <= 300
-    assert sum(row["doc_id"] == "1" for row in memory) > 2
-    assert all("score" not in row for row in memory)
-    assert all("last_local_score" not in row for row in memory)
-
-
-def test_lookup_uses_current_page_even_if_not_in_active_memory_and_promotes_exact_sentence():
-    question = "Question"
-    search = "Exact Page"
-    context = _query_context(question, search)
-    hits = [
-        _hit("1", "High One", ["High evidence."], 1),
-        _hit("2", "High Two", ["Other evidence."], 2),
-        _hit("3", "High Three", ["Other evidence."], 3),
-        _hit("4", "High Four", ["Other evidence."], 4),
-        _hit("5", "Exact Page", ["Target is here.", "Target appears again."], 5),
-    ]
-    page_scores = {
-        (context, "1"): 10.0,
-        (context, "2"): 9.0,
-        (context, "3"): 8.0,
-        (context, "4"): 7.0,
-        (context, "5"): 1.0,
-    }
-    sentence_scores = {
-        (context, "1", 0): 1000.0,
-        (context, "2", 0): 900.0,
-        (context, "3", 0): 800.0,
-        (context, "5", 0): -100.0,
-        (context, "5", 1): -101.0,
-    }
-    backend = LocalRerankBackend({search: hits}, page_scores, sentence_scores=sentence_scores)
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=5,
-        local_rerank_page_count=4,
-        question=question,
-        max_evidence_snippets=1,
-        max_evidence_chars=6000,
-    )
-
-    retriever.search(search)
-    assert retriever.current_page_title == "Exact Page"
-    assert retriever.active_memory_snapshot()[0]["doc_id"] == "1"
-    assert "5" not in retriever._evidence_doc_id_set
-
-    first = retriever.lookup("Target")
-    assert "[Exact Page | sent 0]" in first
-    assert retriever.current_page_title == "Exact Page"
-    assert retriever.active_memory_snapshot()[0]["doc_id"] == "5"
-    assert retriever.active_memory_snapshot()[0]["source"] == "lookup"
-
-    second = retriever.lookup("Target")
-    assert "[Exact Page | sent 1]" in second
-    assert retriever.last_result["status"] == "found"
-
-
-def test_duplicate_search_is_guarded_without_second_backend_or_reranker_call():
-    question = "Question"
-    search = "Radiohead lead singer"
-    context = _query_context(question, search)
-    hits = [_hit("1", "Radiohead", ["Thom Yorke is the lead singer."], 1)]
-    backend = LocalRerankBackend({search: hits}, {(context, "1"): 1.0})
-    retriever = FullWikiRetriever(
-        backend,
-        search_top_k=1,
-        local_rerank_page_count=1,
-        question=question,
-        duplicate_search_guard=True,
-    )
-
-    retriever.search(search)
-    duplicate_observation = retriever.search("  radiohead   lead singer  ")
-
-    assert len(backend.calls) == 1
-    assert len(backend.page_stage_calls) == 1
-    assert retriever.last_result["duplicate_query"] is True
-    assert retriever.last_result["status"] == "duplicate_query"
-    assert "already performed earlier" in duplicate_observation
-
-
-def test_fallback_without_local_reranker_keeps_classic_current_page_lookup_behavior():
-    class FakeBackend:
-        def search(self, query, top_k=1):
-            hits = [
-                _hit(
-                    "10",
-                    "Scott Derrickson",
-                    [
-                        "Scott Derrickson is an American filmmaker.",
-                        "He was born in Denver, Colorado.",
-                    ],
-                    1,
-                ),
-                _hit("11", "Ed Wood", ["Edward D. Wood Jr. was an American filmmaker."], 2),
-            ]
-            return {
-                "query": query,
-                "mode": "hybrid",
-                "candidate_k": 50,
-                "top_k": top_k,
-                "hits": hits[:top_k],
-                "latency_ms": {"total": 1.0},
-            }
-
-    retriever = FullWikiRetriever(FakeBackend(), search_top_k=2, max_observation_chars=4000)
-    observation = retriever.search("Scott Derrickson Ed Wood")
-
-    assert retriever.current_page_title == "Scott Derrickson"
-    assert "[Scott Derrickson | sent 0]" in observation
-    lookup = retriever.lookup("Denver")
-    assert "[Scott Derrickson | sent 1]" in lookup
+def test_session_settings_are_checked():
+    backend = PageBackend({}, {})
+    with pytest.raises(ValueError, match="question_top_k"):
+        FullWikiSession(backend, "Question", rerank_top_k=5, question_top_k=7)
+    with pytest.raises(ValueError, match="pages_per_search"):
+        FullWikiSession(backend, "Question", pages_per_search=-1)
+    backend.local_reranker = None
+    with pytest.raises(RuntimeError, match="page reranker"):
+        FullWikiSession(backend, "Question")
 
 
 def _unreachable(*args, **kwargs):

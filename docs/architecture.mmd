@@ -1,49 +1,47 @@
-flowchart LR
+flowchart TB
     Q["HotpotQA question"]
 
     subgraph Shared["Shared retrieval stack"]
         BM25["Lucene BM25<br/>top 50"]
         Dense["BGE dense, exact search<br/>top 50"]
         RRF["Reciprocal Rank Fusion<br/>k = 60"]
-        Hydrate["Hydrate top 15"]
-        PageCE["BGE page-level reranker<br/>15 query-page pairs"]
+        PageCE["BGE page-level reranker<br/>scores the first 50 pages"]
     end
 
     Q --> BM25
     Q --> Dense
     BM25 --> RRF
     Dense --> RRF
-    RRF --> Hydrate --> PageCE
+    RRF --> PageCE
+    PageCE --> Own["7 best pages for the<br/>question, shown whole"]
 
     subgraph Baseline["Reranked single-pass RAG"]
-        Top7["Top 7 pages"]
-        Context7["All non-empty sentences<br/>from 7 Hotpot intro paragraphs"]
-        OneShot["One Qwen2.5-7B generation"]
+        OneShot["One Qwen2.5-7B<br/>generation"]
     end
-
-    PageCE --> Top7 --> Context7 --> OneShot
 
     subgraph Agent["ReAct multi-hop agent"]
-        Current["Current page<br/>local page rank 1"]
-        Top4["Top 4 pages"]
-        SentenceCE["Sentence-level reranking<br/>all non-empty sentences"]
-        Memory["Persistent evidence memory<br/>12 snippets / 6K chars"]
-        Reason["Thought → Action → Observation"]
-        Tools["search[...] / lookup[...]"]
+        Reason["Thought → Action, reading<br/>every page shown so far"]
+        New["3 best new pages,<br/>shown whole"]
     end
 
-    PageCE --> Current
-    PageCE --> Top4 --> SentenceCE --> Memory
-    Current --> Reason
-    Memory --> Reason
-    Reason --> Tools
-    Tools -->|"next search"| BM25
-    Tools -->|"lookup current page"| Current
+    Own --> OneShot
+    Own --> Reason
+    Reason -->|"search[...]:<br/>the same stack again"| New
+    New --> Reason
 
-    Checks["Answer checks<br/>wrong answer type: one fallback<br/>reader call; drop title disambiguator"]
-    Cite["Citation step<br/>one Qwen call picks the supporting<br/>sentences from all pages shown<br/>and pages named in question or answer"]
-    OneShot -->|"answer"| Checks
-    Reason -->|"finish[...], or the fallback<br/>reader at the step budget"| Checks
+    Draft["The system's own<br/>answer and citations"]
+    OneShot --> Draft
+    Reason -->|"finish[...], or the<br/>step budget is used up"| Draft
+
+    subgraph Finish["Finishing steps, the same for both systems"]
+        Checks["Answer checks<br/>no answer or a wrong type:<br/>one fallback reader call"]
+        Cite["Citation step<br/>two pages cited: kept;<br/>else one call picks them"]
+        Vote["Voting reader (optional)<br/>5 + 10 samples vote on<br/>pages, answer, citations"]
+    end
+
+    Draft --> Checks
     Checks --> Cite
+    Draft -.-> Vote
     Cite --> Output["Answer + supporting facts"]
-    Output --> Eval["HotpotQA answer / support / joint EM & F1"]
+    Vote -.-> Output
+    Output --> Eval["Official answer, support<br/>and joint EM & F1"]

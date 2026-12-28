@@ -7,9 +7,10 @@ from eval.compare_results import (
     ComparisonValidationError,
     compare_results,
     validate_manifests,
-    validate_protocol_contracts,
     validate_record_alignment,
+    validate_settings,
 )
+from eval.run_eval import resolve_settings
 
 
 class TestCompareResults(unittest.TestCase):
@@ -73,46 +74,34 @@ class TestCompareResults(unittest.TestCase):
                 },
             },
         }
-        if runner == "single_pass_rag":
-            manifest.update({
-                "retrieval_calls_per_question": 1,
-                "generation_calls_per_question": 1,
-                "documents_hydrated_for_page_reranking": 15,
-                "documents_in_reader_context": 7,
-                "page_reranker_enabled": True,
-                "sentence_reranker_enabled": False,
-            })
-        else:
-            manifest.update({
-                "max_hops": 7,
-                "documents_per_search": 15,
-                "local_rerank_page_count": 4,
-                "max_working_evidence_snippets": 12,
-                "max_working_evidence_characters": 6000,
-                "working_evidence_policy": "lookup_protected_then_within_search_sentence_rank",
-            })
+        manifest["settings"] = resolve_settings("config/fullwiki.yaml")
+        searches = 1.0 if runner == "single_pass_rag" else 2.4
+        manifest["usage"] = {
+            "llm_calls_per_question": searches + 1, "tool_calls_per_question": searches,
+            "prompt_tokens_per_question": 2000.0 * searches, "completion_tokens_per_question": None,
+        }
         return manifest
 
-    def test_protocol_requires_both_runs_to_agree_on_the_citation_step(self):
+    def test_both_runs_must_use_the_same_settings(self):
         baseline = self._manifest("single_pass_rag", 30)
         react = self._manifest("react", 80)
-        baseline.update({"citation_step": True, "generation_calls_per_question": 2})
-        react["citation_step"] = True
-        self.assertTrue(validate_protocol_contracts(baseline, react)["citation_step"])
+        self.assertEqual(validate_settings(baseline, react)["rerank_top_k"], 50)
 
-        react["citation_step"] = False
-        with self.assertRaises(ComparisonValidationError):
-            validate_protocol_contracts(baseline, react)
+        # Where a run took place and what only ReAct reads may differ.
+        react["settings"].update({"api_base": "http://elsewhere/v1", "max_tool_steps": 5, "pages_per_search": 4})
+        self.assertEqual(validate_settings(baseline, react)["max_tool_steps"], 5)
 
-    def test_protocol_requires_both_runs_to_agree_on_the_answer_checks(self):
-        baseline = self._manifest("single_pass_rag", 30)
-        react = self._manifest("react", 80)
-        baseline["answer_checks"] = react["answer_checks"] = True
-        self.assertTrue(validate_protocol_contracts(baseline, react)["answer_checks"])
+        for key, value in (("citation_step", False), ("answer_checks", False), ("voting", True),
+                           ("rerank_top_k", 15), ("question_top_k", 5), ("repetition_penalty", 1.0),
+                           ("evaluation_split", "train")):
+            changed = {**react, "settings": {**react["settings"], key: value}}
+            with self.assertRaisesRegex(ComparisonValidationError, key):
+                validate_settings(baseline, changed)
 
-        react["answer_checks"] = False
-        with self.assertRaises(ComparisonValidationError):
-            validate_protocol_contracts(baseline, react)
+        with self.assertRaisesRegex(ComparisonValidationError, "ReAct runner"):
+            validate_settings(baseline, baseline)
+        with self.assertRaisesRegex(ComparisonValidationError, "must record their settings"):
+            validate_settings({"runner": "single_pass_rag"}, {"runner": "react"})
 
     def test_dense_search_must_match_but_exact_search_needs_no_nprobe(self):
         baseline = self._manifest("single_pass_rag", 30)
@@ -142,7 +131,7 @@ class TestCompareResults(unittest.TestCase):
         ]
         react = [
             self._record("q1", "bridge", True, True, 0.90, 20.0, 2),
-            self._record("q2", "comparison", True, True, 1.00, 24.0, 3),
+            self._record("q2", "comparison", True, True, 1.00, 24.0, 0),  # answered from the first pages
         ]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -191,6 +180,17 @@ class TestCompareResults(unittest.TestCase):
             for filename in expected:
                 self.assertTrue(os.path.exists(os.path.join(output_dir, filename)))
                 self.assertTrue(os.path.exists(os.path.join(publish_dir, filename)))
+
+            with open(os.path.join(output_dir, "comparison_report.md"), encoding="utf-8") as f:
+                report = f.read()
+            for text in (
+                "2 HotpotQA FullWiki dev questions", "**95.00** and the reranked", "**+50.00 percentage points**",
+                "scores its first 50 pages and the best 7", "stand when they name exactly two pages",
+                "| Net change for ReAct | **+1** | **+1** |", "| Searches / question | 1.00 | 2.40 |",
+                "| Completion tokens / question | n/a | n/a |", "| 0 | 1 | 100.00 | 80.00 |",
+            ):
+                self.assertIn(text, report)
+            self.assertNotIn("voting reader", report)
 
 
 if __name__ == "__main__":

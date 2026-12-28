@@ -3,7 +3,13 @@
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 from agent.baseline_rag import run_single_pass_rag
-from agent.citation import add_citation_step, format_citation_request, parse_citation_output, title_candidates
+from agent.citation import (
+    add_citation_step,
+    format_citation_request,
+    parse_citation_output,
+    split_citations,
+    title_candidates,
+)
 from agent.engine import run_react_agent
 from tools.local_retriever import LocalHotpotRetriever
 
@@ -84,10 +90,37 @@ def test_citation_step_falls_back_or_is_skipped():
     assert "citation" not in add_citation_step(finished("no"), never_called, object())  # e.g. live Wikipedia
 
 
+def test_own_citations_must_name_a_sentence_that_was_shown():
+    shown = [["AT&amp;T", 0], ["'Tis the Fifteenth Season", 2], ["St. Louis, Missouri", 1]]
+    cited = [["AT&T", 0], ["tis the fifteenth season", 2], ["St Louis Missouri", 1],
+             ["AT&T", 0], ["AT&T", 1], ["Missouri", 1]]
+    valid, invalid = split_citations(cited, shown)
+    assert valid == shown  # the corpus titles, each fact once
+    assert invalid == [["AT&T", 1], ["Missouri", 1]]
+
+
+def test_own_citations_that_name_exactly_two_pages_stand_without_a_model_call():
+    def finished(facts):
+        return {
+            "question": QUESTION, "final_answer": "no", "predicted_supporting_facts": facts,
+            "observed_supporting_facts": [["Scott Derrickson", 1], ["Ed Wood", 1]],
+        }
+
+    two_pages = [["Scott Derrickson", 0], ["Scott Derrickson", 1], ["Ed Wood", 1]]
+    state = add_citation_step(finished(list(two_pages)), FakeListChatModel(responses=[]), _retriever())
+    assert state["predicted_supporting_facts"] == two_pages
+    assert "citation" not in state and "agent_supporting_facts" not in state
+
+    # HotpotQA evidence never lies on one page or on three, so those go to the step.
+    for facts in ([["Ed Wood", 1]], [["Scott Derrickson", 1], ["Ed Wood", 1], ["Sinister", 0]]):
+        state = add_citation_step(finished(facts), FakeListChatModel(responses=['{"sentences": [2, 4]}']), _retriever())
+        assert state["predicted_supporting_facts"] == [["Scott Derrickson", 1], ["Ed Wood", 1]]
+        assert state["agent_supporting_facts"] == facts
+
+
 def test_both_systems_run_the_citation_step_when_asked():
     react_llm = FakeListChatModel(responses=[
-        "Thought: I need Scott Derrickson.\nAction: search[Scott Derrickson]",
-        "Thought: Now Ed Wood.\nAction: search[Ed Wood]",
+        "Thought: No page says where Ed Wood was born.\nAction: search[Ed Wood]",
         'Thought: Denver and Poughkeepsie differ.\nAction: finish[no]\nSupport: [["Scott Derrickson", 1]]',
         '{"sentences": [2, 4]}',
     ])

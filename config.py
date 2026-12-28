@@ -30,31 +30,29 @@ os.environ.setdefault("OPENAI_API_KEY", OPENAI_API_KEY if OPENAI_API_KEY else "E
 
 # Reader
 LLM_MODEL_NAME = "Qwen/Qwen2.5-7B-Instruct"
+REPETITION_PENALTY = 1.05
+
+# Cross-encoder page reranker, and the question's own search that both systems start from
+LOCAL_RERANKER_MODEL = "BAAI/bge-reranker-base"
+LOCAL_RERANKER_DEVICE = "cuda"
+LOCAL_RERANKER_MAX_LENGTH = 512
+LOCAL_RERANKER_BATCH_SIZE = 32
+RERANK_TOP_K = 50
+QUESTION_TOP_K = 7
 
 # ReAct agent
 MAX_AGENT_HOPS = 7
-REACT_SEARCH_TOP_K = 15
-REACT_LOCAL_RERANK_PAGE_COUNT = 4
-REACT_MAX_EVIDENCE_SNIPPETS = 12
-REACT_MAX_EVIDENCE_CHARS = 6000
-REACT_MAX_OBSERVATION_CHARS = 6000
+PAGES_PER_SEARCH = 3
 USE_GRAPH_EXPANSION = False
 GRAPH_FOCUS_DOC_COUNT = 2
 GRAPH_CANDIDATE_QUOTA = 10
-GRAPH_WEIGHT_SOURCE_SENT_SCORE = 2.0
 GRAPH_WEIGHT_ANCHOR_OVERLAP = 1.5
 GRAPH_WEIGHT_TITLE_OVERLAP = 1.0
 GRAPH_WEIGHT_OUTDEGREE_PENALTY = 0.3
 
-# Query-local cross-encoder reranker shared by ReAct and the baseline
-REACT_LOCAL_RERANKER_MODEL = "BAAI/bge-reranker-base"
-REACT_LOCAL_RERANKER_DEVICE = "cuda"
-REACT_LOCAL_RERANKER_MAX_LENGTH = 512
-REACT_LOCAL_RERANKER_BATCH_SIZE = 32
-
-# Single-pass RAG baseline
-BASELINE_SEARCH_TOP_K = 7
-BASELINE_RERANK_TOP_K = 15
+# Voting reader (agent/vote.py)
+VOTE_SAMPLES = 5
+VOTE_FINAL_SAMPLES = 10
 
 # Machine/user-specific: identifies this client to the live Wikipedia API.
 WIKIPEDIA_USER_AGENT = os.getenv(
@@ -62,6 +60,7 @@ WIKIPEDIA_USER_AGENT = os.getenv(
 )
 
 HOTPOT_DATA_URLS = {
+    "train": "http://curtis.ml.cmu.edu/datasets/hotpot/hotpot_train_v1.1.json",
     "validation": "http://curtis.ml.cmu.edu/datasets/hotpot/hotpot_dev_fullwiki_v1.json",
     "test": "http://curtis.ml.cmu.edu/datasets/hotpot/hotpot_test_fullwiki_v1.json",
 }

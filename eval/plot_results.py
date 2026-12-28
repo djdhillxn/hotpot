@@ -54,9 +54,9 @@ def generate_eval_plots_and_report(results, output_dir="eval_results", run_label
     hop_chart_path = None
     if max(step_counts) > 1:
         plt.figure(figsize=(7, 4))
-        plt.hist(step_counts, bins=range(1, max(step_counts) + 2), align="left", rwidth=0.8, color="#2b5c8f", edgecolor="black")
-        plt.title(f"Distribution of {run_label} Reasoning Hops per Question", fontsize=13, fontweight="bold")
-        plt.xlabel("Number of Hops", fontsize=11)
+        plt.hist(step_counts, bins=range(min(step_counts), max(step_counts) + 2), align="left", rwidth=0.8, color="#2b5c8f", edgecolor="black")
+        plt.title(f"{run_label}: Steps After the Question's Own Search", fontsize=13, fontweight="bold")
+        plt.xlabel("Number of Steps", fontsize=11)
         plt.ylabel("Frequency", fontsize=11)
         plt.grid(axis="y", linestyle="--", alpha=0.5)
 
@@ -71,9 +71,9 @@ def generate_eval_plots_and_report(results, output_dir="eval_results", run_label
         f.write(f"# HotpotQA FullWiki {run_label} Evaluation Report\n\n")
         f.write(f"**Total Questions Evaluated**: {total_count}\n")
         f.write(f"**Average Latency**: {avg_latency:.2f}s per question\n")
-        f.write(f"**Average Trajectory Hops**: {avg_steps:.2f} steps\n\n")
+        f.write(f"**Average Trajectory Length**: {avg_steps:.2f} steps\n\n")
 
-        f.write("## HotpotQA Dev Summary Metrics (Official Formulas)\n\n")
+        f.write("## HotpotQA Summary Metrics (Official Formulas)\n\n")
         f.write("| Metric | Score (% / Value) |\n")
         f.write("| :--- | :--- |\n")
         f.write(f"| Answer Exact Match (EM) | {avg_em * 100:.1f}% |\n")
@@ -82,7 +82,7 @@ def generate_eval_plots_and_report(results, output_dir="eval_results", run_label
         f.write(f"| Supporting Facts F1 | {avg_sp_f1 * 100:.1f}% |\n")
         f.write(f"| **Joint Exact Match (Joint EM)** | **{avg_joint_em * 100:.1f}%** |\n")
         f.write(f"| **Joint F1 Score (Joint F1)** | **{avg_joint_f1 * 100:.1f}%** |\n")
-        f.write(f"| Average Hops per Question | {avg_steps:.2f} |\n\n")
+        f.write(f"| Average Steps per Question | {avg_steps:.2f} |\n\n")
 
         f.write("## Evaluation Visualizations\n\n")
         f.write(f"![Benchmark Metrics]({os.path.basename(chart_path)})\n\n")

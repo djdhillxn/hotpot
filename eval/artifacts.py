@@ -114,62 +114,33 @@ def write_run_manifest(output_dir, manifest):
     return path
 
 
-def fact_pairs(items):
-    """[[title, sent_id], ...] from logged sentence or snippet dicts."""
-    return [[item.get("title"), item.get("sent_id")] for item in items or [] if isinstance(item, dict)]
-
-
-def _shown_facts(retrieval):
-    hits = retrieval.get("hits") or []
-    if not hits and retrieval.get("title"):
-        hits = [{"title": retrieval["title"], "sentences": retrieval.get("sentences")}]
-    return [
-        [hit.get("title"), sentence.get("sent_id")]
-        for hit in hits
-        for sentence in hit.get("sentences") or []
-        if isinstance(sentence, dict)
-    ]
-
-
-# Telemetry that compact_retrieval() replaces with a compact projection or drops.
-_HEAVY_TELEMETRY = {
-    "hits", "sentences", "retrieved_hits", "local_reranked_hits",  # -> "shown", "ranked"
-    "new_evidence_snippets", "evicted_evidence_snippets",  # -> "memory_added", "memory_evicted"
-    "active_memory_snippets",  # per-step snapshot; the record keeps the final one
-    "local_reranker",  # run-wide counters, also in run_manifest.json
-}
+# Telemetry that compact_retrieval() replaces ("hits" -> "shown", "local_reranked_hits" -> "ranked").
+_HEAVY_TELEMETRY = {"hits", "local_reranked_hits"}
 
 
 def compact_retrieval(retrieval):
-    """Summarize one tool call's telemetry for the saved trajectory.
+    """Summarize one search's telemetry for the saved trajectory.
 
-    Every other field is kept as logged: status, query, the current page and why it
-    was chosen, exact-title flags, evidence and reranker-pair counts, the latency
-    breakdown and any graph-expansion log. Sentence texts are dropped: "shown" lists
-    the (title, sent_id) pairs the model was shown, the corpus restores any text, and
-    the step's observation holds exactly what the model read. "ranked" lists the
-    reranked pages as [doc_id, title, first-stage rank, BM25 rank, dense rank,
+    Every other field is kept as logged: status, query, the current page, exact-title flags,
+    reranker-pair counts, the latency breakdown and any graph-expansion log. Sentence texts
+    are dropped: "shown" lists the (title, sent_id) pairs the model was shown, the corpus
+    restores any text, and the step's observation holds exactly what the model read. "ranked"
+    lists the reranked pages as [doc_id, title, first-stage rank, BM25 rank, dense rank,
     reranker score].
     """
     def score(value):
         return None if value is None else round(float(value), 4)
 
     compact = {key: value for key, value in retrieval.items() if key not in _HEAVY_TELEMETRY}
-    ranked = retrieval.get("local_reranked_hits") or retrieval.get("retrieved_hits") or []
     compact["ranked"] = [
-        [hit.get("doc_id"), hit.get("title"), hit.get("retrieval_rank", hit.get("rank")),
+        [hit.get("doc_id"), hit.get("title"), hit.get("retrieval_rank"),
          hit.get("bm25_rank"), hit.get("dense_rank"), score(hit.get("local_rerank_score"))]
-        for hit in ranked
+        for hit in retrieval.get("local_reranked_hits") or []
     ]
-    compact["shown"] = _shown_facts(retrieval)
-    compact["reranker_pairs"] = (
-        int(retrieval.get("local_page_pair_count") or 0)
-        + int(retrieval.get("local_sentence_pair_count") or 0)
-    )
-    for source, target in (("new_evidence_snippets", "memory_added"),
-                           ("evicted_evidence_snippets", "memory_evicted")):
-        if retrieval.get(source):
-            compact[target] = fact_pairs(retrieval[source])
+    compact["shown"] = [
+        [hit["title"], sentence["sent_id"]]
+        for hit in retrieval.get("hits") or [] for sentence in hit["sentences"]
+    ]
     return compact
 
 
@@ -182,11 +153,11 @@ def compact_step(step):
 
 
 def usage_from_steps(steps):
-    """Per-question cost: LLM calls and tokens, tool calls, cross-encoder pairs scored.
+    """Per-question cost: LLM calls and tokens, searches, cross-encoder pairs scored.
 
-    tool_calls counts the search/lookup actions the model issued (a blocked repeat
-    search counts but runs no retrieval). Token totals are None when the server did
-    not report usage for some call.
+    tool_calls counts every search, including the one for the question itself (a blocked
+    repeat counts but runs no retrieval). Token totals are None when the server did not
+    report usage for some call.
     """
     llm_steps = [step for step in steps if "llm_latency_seconds" in step]
 
@@ -199,9 +170,6 @@ def usage_from_steps(steps):
         "llm_calls": len(llm_steps),
         "prompt_tokens": tokens("prompt_tokens"),
         "completion_tokens": tokens("completion_tokens"),
-        "tool_calls": sum(1 for step in steps if step.get("action_type") in {"search", "lookup"}),
-        "reranker_pairs": sum(
-            int(r.get("local_page_pair_count") or 0) + int(r.get("local_sentence_pair_count") or 0)
-            for r in retrievals
-        ),
+        "tool_calls": sum(1 for step in steps if step.get("action_type") == "search"),
+        "reranker_pairs": sum(int(r.get("local_page_pair_count") or 0) for r in retrievals),
     }

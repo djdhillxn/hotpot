@@ -1,18 +1,17 @@
 class LocalHotpotRetriever:
-    def __init__(self, context_paragraphs=None, max_observation_chars=800):
+    """Offline toolset over one question's own HotpotQA paragraphs, for tests and demos.
+
+    A search opens the one paragraph that matches best and shows it whole.
+    """
+
+    def __init__(self, context_paragraphs=None):
         self.corpus = {}
-        self.max_observation_chars = max_observation_chars
         if context_paragraphs:
             self.load_context(context_paragraphs)
-        self.current_title = None
-        self.last_result = None
-
-    @property
-    def current_page_title(self):
-        return self.current_title
+        self.reset()
 
     def reset(self):
-        self.current_title = None
+        self.current_page_title = None
         self.last_result = None
 
     def page_sentences(self, title):
@@ -65,48 +64,21 @@ class LocalHotpotRetriever:
             "sentences": sentence_list,
         }
 
-    def _visible_sentences(self, page, sentence_ids=None):
-        if sentence_ids is None:
-            sentence_ids = range(len(page["sentences"]))
-
-        visible = []
-        char_count = 0
-        for sent_id in sentence_ids:
-            if sent_id < 0 or sent_id >= len(page["sentences"]):
-                continue
-            text = page["sentences"][sent_id]
-            rendered = f"[{page['title']} | sent {sent_id}] {text}"
-            if visible and char_count + len(rendered) > self.max_observation_chars:
-                break
-            visible.append({"sent_id": sent_id, "text": text})
-            char_count += len(rendered)
-
-        return visible
-
-    @staticmethod
-    def _render_sentences(title, sentences):
-        if not sentences:
-            return "(no sentence text available)"
-        return "\n".join(
-            f"[{title} | sent {item['sent_id']}] {item['text']}" for item in sentences
-        )
-
     def _load_page(self, page, query, match_type):
-        self.current_title = page["title"]
-        visible = self._visible_sentences(page)
+        title = page["title"]
+        self.current_page_title = title
         self.last_result = {
             "action": "search",
             "query": query,
             "status": "loaded",
             "match_type": match_type,
-            "title": page["title"],
-            "sentences": visible,
+            "hits": [{
+                "title": title,
+                "sentences": [{"sent_id": i, "text": text} for i, text in enumerate(page["sentences"])],
+            }],
         }
-        return (
-            f"Observation: Loaded [{page['title']}]. Sentence IDs are HotpotQA sentence IDs; "
-            "use them exactly when citing supporting facts.\n"
-            + self._render_sentences(page["title"], visible)
-        )
+        lines = [f"[{title} | sent {i}] {text}" for i, text in enumerate(page["sentences"])]
+        return f"Observation: Loaded [{title}].\n" + "\n".join(lines or ["(no sentence text available)"])
 
     def search(self, query):
         query_clean = query.strip().strip("'\"").lower()
@@ -129,53 +101,7 @@ class LocalHotpotRetriever:
             "query": query,
             "status": "not_found",
             "match_type": None,
-            "title": None,
-            "sentences": [],
+            "hits": [],
             "available_titles": available_titles,
         }
         return f"Observation: Could not find page for '{query}'. Available documents: {available_titles}"
-
-    def lookup(self, keyword):
-        if not self.current_title:
-            self.last_result = {
-                "action": "lookup",
-                "query": keyword,
-                "status": "no_current_page",
-                "title": None,
-                "sentences": [],
-            }
-            return "Observation: No document currently loaded. Perform a `search` first."
-
-        keyword_clean = keyword.strip().strip("'\"").lower()
-        page = self.corpus.get(self.current_title.lower())
-        if page is None:
-            return f"Observation: Current document [{self.current_title}] is unavailable."
-
-        matching_ids = [
-            sent_id
-            for sent_id, sentence in enumerate(page["sentences"])
-            if keyword_clean in sentence.lower()
-        ]
-        visible = self._visible_sentences(page, matching_ids[:3])
-
-        if visible:
-            self.last_result = {
-                "action": "lookup",
-                "query": keyword,
-                "status": "found",
-                "title": page["title"],
-                "sentences": visible,
-            }
-            return (
-                f"Observation: Found matches in [{page['title']}]. Sentence IDs are HotpotQA sentence IDs.\n"
-                + self._render_sentences(page["title"], visible)
-            )
-
-        self.last_result = {
-            "action": "lookup",
-            "query": keyword,
-            "status": "not_found",
-            "title": page["title"],
-            "sentences": [],
-        }
-        return f"Observation: Could not find '{keyword}' in [{page['title']}]."

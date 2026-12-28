@@ -114,6 +114,15 @@ COMPARABILITY_FIELDS = [
 # and exact search has no nprobe.
 MAY_BE_ABSENT_FROM_BOTH = {"dense search", "dense nprobe"}
 
+# Settings that may differ between the two runs: where they ran, and what only ReAct reads.
+UNSHARED_SETTINGS = {
+    "api_base", "index_dir", "max_tool_steps", "pages_per_search", "use_graph_expansion",
+    "graph_focus_doc_count", "graph_candidate_quota", "graph_weight_anchor_overlap",
+    "graph_weight_title_overlap", "graph_weight_outdegree_penalty",
+}
+
+SPLIT_NAMES = {"train": "training", "validation": "dev", "test": "test"}
+
 
 class ComparisonValidationError(ValueError):
     pass
@@ -277,103 +286,29 @@ def validate_manifests(baseline_manifest, react_manifest):
     return matched
 
 
-
-def validate_protocol_contracts(baseline_manifest, react_manifest):
-    problems = []
-
-    def require(condition, message):
-        if not condition:
-            problems.append(message)
-
-    require(
-        baseline_manifest.get("runner") == "single_pass_rag",
-        f"baseline runner must be 'single_pass_rag', got {baseline_manifest.get('runner')!r}",
-    )
-    require(
-        react_manifest.get("runner") == "react",
-        f"ReAct runner must be 'react', got {react_manifest.get('runner')!r}",
-    )
-    require(
-        int(baseline_manifest.get("retrieval_calls_per_question") or 0) == 1,
-        "baseline must use exactly one retrieval call per question",
-    )
-    citation_step = bool(baseline_manifest.get("citation_step"))  # absent in runs before the step existed
-    require(
-        citation_step == bool(react_manifest.get("citation_step")),
-        "baseline and ReAct must both use the citation step, or neither",
-    )
-    require(
-        int(baseline_manifest.get("generation_calls_per_question") or 0) == 1 + citation_step,
-        "baseline must use one answer generation call per question, plus one citation call"
-        " when the citation step is on",
-    )
-    answer_checks = bool(baseline_manifest.get("answer_checks"))  # absent in runs before the checks
-    require(
-        answer_checks == bool(react_manifest.get("answer_checks")),
-        "baseline and ReAct must both use the answer checks, or neither",
-    )
-    require(
-        baseline_manifest.get("page_reranker_enabled") is True,
-        "baseline page reranker must be enabled",
-    )
-    require(
-        baseline_manifest.get("sentence_reranker_enabled") is False,
-        "baseline sentence reranker must be disabled",
-    )
-
-    baseline_hydrated = int(
-        baseline_manifest.get("documents_hydrated_for_page_reranking") or 0
-    )
-    baseline_reader = int(baseline_manifest.get("documents_in_reader_context") or 0)
-    react_search_docs = int(react_manifest.get("documents_per_search") or 0)
-    react_sentence_pages = int(react_manifest.get("local_rerank_page_count") or 0)
-    react_snippets = int(react_manifest.get("max_working_evidence_snippets") or 0)
-    react_memory_chars = int(
-        react_manifest.get("max_working_evidence_characters") or 0
-    )
-
-    require(baseline_hydrated > 0, "baseline must hydrate documents before page reranking")
-    require(
-        0 < baseline_reader <= baseline_hydrated,
-        "baseline reader-context document count must be positive and no larger than hydrated count",
-    )
-    require(
-        react_search_docs == baseline_hydrated,
-        "baseline and ReAct must page-rerank the same number of hydrated candidates",
-    )
-    require(
-        0 < react_sentence_pages <= react_search_docs,
-        "ReAct sentence-rerank page count must be positive and within the page candidate set",
-    )
-    require(react_snippets > 0, "ReAct persistent snippet-memory size must be positive")
-    require(react_memory_chars > 0, "ReAct persistent snippet-memory character budget must be positive")
-
+def validate_settings(baseline_manifest, react_manifest):
+    """The runs must be this harness's two systems under the same settings; returns those."""
+    problems = [
+        f"{label} runner must be {runner!r}, got {manifest.get('runner')!r}"
+        for label, runner, manifest in (
+            ("baseline", "single_pass_rag", baseline_manifest),
+            ("ReAct", "react", react_manifest),
+        )
+        if manifest.get("runner") != runner
+    ]
+    baseline, react = baseline_manifest.get("settings") or {}, react_manifest.get("settings") or {}
+    if not baseline or not react:
+        problems.append("both run manifests must record their settings")
+    problems += [
+        f"{key}: baseline={baseline.get(key)!r}, react={react.get(key)!r}"
+        for key in sorted(baseline.keys() | react.keys())
+        if key not in UNSHARED_SETTINGS and baseline.get(key) != react.get(key)
+    ]
     if problems:
         raise ComparisonValidationError(
-            "Run protocol contracts are not the intended final baseline/ReAct experiment:\n  "
-            + "\n  ".join(problems)
+            "The runs were not made under the same settings:\n  " + "\n  ".join(problems)
         )
-
-    return {
-        "citation_step": citation_step,
-        "answer_checks": answer_checks,
-        "baseline": {
-            "retrieval_calls_per_question": 1,
-            "generation_calls_per_question": 1 + citation_step,
-            "documents_hydrated_for_page_reranking": baseline_hydrated,
-            "documents_in_reader_context": baseline_reader,
-            "page_reranker_enabled": True,
-            "sentence_reranker_enabled": False,
-        },
-        "react": {
-            "max_hops": int(react_manifest.get("max_hops") or 0),
-            "documents_per_search": react_search_docs,
-            "local_rerank_page_count": react_sentence_pages,
-            "max_working_evidence_snippets": react_snippets,
-            "max_working_evidence_characters": react_memory_chars,
-            "working_evidence_policy": react_manifest.get("working_evidence_policy"),
-        },
-    }
+    return react
 
 
 def mean_pct(records, key):
@@ -626,8 +561,8 @@ def plot_official_metrics(b_summary, r_summary, deltas_by_type, output_dir):
         labels,
         baseline_values,
         react_values,
-        "HotpotQA FullWiki: ReAct improves every official metric",
-        "Same 7,405 questions, frozen Qwen2.5-7B reader, hybrid retriever, and BGE page reranker",
+        "HotpotQA FullWiki: official metrics",
+        f"Same {r_summary['overall']['count']:,} questions, reader, hybrid retriever and page reranker",
         output_dir,
         "official_metrics_comparison",
         deltas=[deltas_by_type["overall"][key] for _, key in OFFICIAL_METRICS],
@@ -642,8 +577,8 @@ def plot_question_types(b_summary, r_summary, deltas_by_type, output_dir):
         labels,
         baseline_values,
         react_values,
-        "Joint F1 gains persist across HotpotQA question types",
-        "Percentage-point change in Joint F1; question type comes from the official dev annotations",
+        "Joint F1 by HotpotQA question type",
+        "Percentage-point change in Joint F1; question type comes from the official annotations",
         output_dir,
         "joint_f1_by_question_type",
         deltas=[deltas_by_type[group]["joint_f1"] for group in ["overall", "bridge", "comparison"]],
@@ -664,7 +599,7 @@ def plot_evidence_coverage(b_evidence, r_evidence, output_dir):
         labels,
         baseline_values,
         react_values,
-        "Iterative retrieval exposes more of the gold evidence",
+        "Gold evidence shown to each system",
         "Diagnostic evidence-coverage metrics; these are not official HotpotQA leaderboard metrics",
         output_dir,
         "evidence_coverage_comparison",
@@ -703,7 +638,7 @@ def plot_paired_transitions(answer_outcomes, joint_outcomes, output_dir):
     ax.set_ylim(-0.45, 1.55)
     ax.set_yticklabels(labels)
     ax.set_xlabel("Number of paired questions")
-    ax.set_title("ReAct rescues more exact-match failures than it introduces", loc="left", fontweight="bold", pad=20)
+    ax.set_title("Questions that only one system gets exactly right", loc="left", fontweight="bold", pad=20)
     ax.text(
         0.0,
         1.02,
@@ -754,7 +689,7 @@ def plot_quality_cost(b_summary, r_summary, b_latency, r_latency, output_dir):
     ax.text(
         0.0,
         1.02,
-        "ReAct trades additional tool calls for higher end-to-end answer + support quality",
+        "Joint F1 against mean latency per question, both runs at the same concurrency",
         transform=ax.transAxes,
         ha="left",
         va="bottom",
@@ -780,7 +715,7 @@ def plot_react_by_hops(hop_summary, output_dir):
     ax.plot(hops, react_joint, marker="o", linewidth=2.5, color=REACT_COLOR, label="ReAct Joint F1")
     ax.plot(hops, baseline_joint, marker="o", linewidth=2.0, linestyle="--", color=BASELINE_COLOR, label="Baseline Joint F1 on same questions")
 
-    ax.set_xlabel("ReAct trajectory length (hops)")
+    ax.set_xlabel("Steps ReAct took after the question's own search")
     ax.set_ylabel("Joint F1 (%)")
     ax2.set_ylabel("Questions", color=MUTED_COLOR)
     ax.set_xticks(hops)
@@ -788,13 +723,15 @@ def plot_react_by_hops(hop_summary, output_dir):
     ax2.set_ylim(bottom=0)
     ax.grid(axis="y", color=GRID_COLOR, linewidth=0.8)
     ax.set_axisbelow(True)
+    ax.set_zorder(ax2.get_zorder() + 1)  # keep the lines in front of the question-count bars
+    ax.patch.set_visible(False)
     ax.spines[["top"]].set_visible(False)
     ax2.spines[["top"]].set_visible(False)
     ax.set_title("ReAct quality by trajectory length", loc="left", fontweight="bold", pad=20)
     ax.text(
         0.0,
         1.02,
-        "Baseline line is recomputed on the exact question subset reaching each ReAct hop count",
+        "The baseline line covers exactly the questions on which ReAct took that many steps",
         transform=ax.transAxes,
         ha="left",
         va="bottom",
@@ -829,6 +766,8 @@ def write_summary_json(
     r_latency,
     b_workload,
     r_workload,
+    b_usage,
+    r_usage,
     hop_summary,
     deltas_by_type,
 ):
@@ -849,7 +788,7 @@ def write_summary_json(
         }
 
     payload = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "comparison_validation": validation,
         "official_metrics": {
             "baseline": b_summary["overall"],
@@ -871,12 +810,12 @@ def write_summary_json(
         "efficiency": {
             "baseline": {
                 "latency_seconds": {key: round(value, 3) for key, value in b_latency.items()},
-                "avg_hops": b_summary["overall"]["steps"],
+                "usage": b_usage,
                 "reranker": b_workload,
             },
             "react": {
                 "latency_seconds": {key: round(value, 3) for key, value in r_latency.items()},
-                "avg_hops": r_summary["overall"]["steps"],
+                "usage": r_usage,
                 "reranker": r_workload,
             },
             "react_to_baseline_mean_latency_ratio": round(
@@ -906,6 +845,8 @@ def write_report(
     r_latency,
     b_workload,
     r_workload,
+    b_usage,
+    r_usage,
     hop_summary,
     deltas_by_type,
     baseline_wall_seconds,
@@ -916,15 +857,17 @@ def write_report(
 
     overall_delta = deltas_by_type["overall"]["joint_f1"]
     latency_ratio = r_latency["mean"] / b_latency["mean"] if b_latency["mean"] else 0.0
+    settings = validation["settings"]
 
     with open(path, "w", encoding="utf-8") as f:
-        f.write("# HotpotQA FullWiki: Final ReAct vs Reranked RAG Comparison\n\n")
+        f.write("# HotpotQA FullWiki: ReAct vs Reranked RAG\n\n")
         f.write(
-            f"Across the same **{validation['question_count']:,} HotpotQA FullWiki dev questions**, "
-            f"the ReAct agent improves Joint F1 from **{b_summary['overall']['joint_f1']:.2f}** "
-            f"to **{r_summary['overall']['joint_f1']:.2f}** (**{overall_delta:+.2f} percentage points**) "
-            f"over a reranked single-pass RAG baseline using the same frozen reader, hybrid retriever, "
-            f"and BGE page reranker. The gain comes at **{latency_ratio:.2f}×** mean per-question latency.\n\n"
+            f"On the same **{validation['question_count']:,} HotpotQA FullWiki "
+            f"{SPLIT_NAMES[settings['evaluation_split']]} questions**, the ReAct agent reaches Joint F1 "
+            f"**{r_summary['overall']['joint_f1']:.2f}** and the reranked single-pass RAG baseline "
+            f"**{b_summary['overall']['joint_f1']:.2f}** (**{overall_delta:+.2f} percentage points**), with the "
+            f"same frozen reader, hybrid retriever and page reranker. ReAct's mean latency per question is "
+            f"**{latency_ratio:.2f}×** the baseline's.\n\n"
         )
 
         f.write("## 1. Experiment Validity\n\n")
@@ -945,11 +888,24 @@ def write_report(
             "page reranker model",
         ]:
             f.write(f"| {label} | `{validation['shared_settings'][label]}` |\n")
-        f.write("\n**Intended experimental difference:** the baseline performs one retrieval and one generation over the top seven reranked pages; ReAct performs adaptive `search` / `lookup` actions with query-local page reranking, sentence-level evidence selection, and bounded persistent snippet memory.")
-        if validation["protocol_contracts"].get("answer_checks"):
-            f.write(" Both systems' answers then pass the same answer checks: an answer of the wrong type for its question (yes/no or not) goes to one fallback reader call over the full intros of the pages shown, and a copied page title loses its disambiguator.")
-        if validation["protocol_contracts"].get("citation_step"):
-            f.write(" Both systems then make the same extra model call that picks the supporting sentences from the full intros of the pages they were shown, plus pages named exactly by the answer or the question.")
+        f.write(
+            f"\n**Intended experimental difference:** both systems open with the same search for the question itself: "
+            f"the reranker scores its first {settings['rerank_top_k']} pages and the best {settings['question_top_k']} are "
+            f"shown whole. The baseline answers from those pages in one generation. ReAct decides, step by step, whether to "
+            f"answer or to search again; each search shows its best {settings['pages_per_search']} new pages, for at most "
+            f"{settings['max_tool_steps']} steps."
+        )
+        if settings["voting"]:
+            f.write(
+                f" Both systems then hand their pages to the same voting reader: {settings['vote_samples']} sampled answers "
+                f"vote on the pages that matter, {settings['vote_final_samples']} more read only those, and the majority answer "
+                f"wins with the citations of the samples that gave it."
+            )
+        else:
+            if settings["answer_checks"]:
+                f.write(" Both systems' answers then pass the same answer checks: an answer of the wrong type for its question (yes/no or not) goes to one fallback reader call over the full intros of the pages shown, and a copied page title loses its disambiguator.")
+            if settings["citation_step"]:
+                f.write(" A system's own citations stand when they name exactly two pages; otherwise both systems make the same extra model call that picks the supporting sentences from the full intros of the pages they were shown, plus pages named exactly by the answer or the question.")
         f.write("\n\n")
 
         f.write("## 2. Headline Official Metrics\n\n")
@@ -1002,7 +958,7 @@ def write_report(
         f.write("| Outcome | Answer EM | Joint EM |\n| :--- | ---: | ---: |\n")
         f.write(f"| Baseline wrong → ReAct correct | **{answer_outcomes['react_only']:,}** | **{joint_outcomes['react_only']:,}** |\n")
         f.write(f"| Baseline correct → ReAct wrong | {answer_outcomes['baseline_only']:,} | {joint_outcomes['baseline_only']:,} |\n")
-        f.write(f"| Net additional correct | **+{answer_outcomes['net_gain']:,}** | **+{joint_outcomes['net_gain']:,}** |\n")
+        f.write(f"| Net change for ReAct | **{answer_outcomes['net_gain']:+,}** | **{joint_outcomes['net_gain']:+,}** |\n")
         f.write("\n")
         f.write(figure("transitions", "Paired outcome transitions"))
         f.write("\n\n")
@@ -1013,7 +969,14 @@ def write_report(
         f.write(f"| Median latency | {b_latency['median']:.2f}s | {r_latency['median']:.2f}s |\n")
         f.write(f"| P90 latency | {b_latency['p90']:.2f}s | {r_latency['p90']:.2f}s |\n")
         f.write(f"| P95 latency | {b_latency['p95']:.2f}s | {r_latency['p95']:.2f}s |\n")
-        f.write(f"| Average hops | {b_summary['overall']['steps']:.2f} | {r_summary['overall']['steps']:.2f} |\n")
+        for label, key in (
+            ("Searches / question", "tool_calls_per_question"),
+            ("Model calls / question", "llm_calls_per_question"),
+            ("Prompt tokens / question", "prompt_tokens_per_question"),
+            ("Completion tokens / question", "completion_tokens_per_question"),
+        ):
+            values = [usage.get(key) for usage in (b_usage, r_usage)]
+            f.write(f"| {label} | " + " | ".join("n/a" if v is None else f"{v:,.2f}" for v in values) + " |\n")
         f.write(f"| Cross-encoder pairs / question | {b_workload['pairs_per_question']:.1f} | {r_workload['pairs_per_question']:.1f} |\n")
         f.write(f"| Total cross-encoder pairs | {b_workload['total_pairs_scored']:,} | {r_workload['total_pairs_scored']:,} |\n")
         if baseline_wall_seconds and react_wall_seconds:
@@ -1021,37 +984,38 @@ def write_report(
             f.write(f"| Wall throughput | {validation['question_count'] / baseline_wall_seconds:.2f} q/s | {validation['question_count'] / react_wall_seconds:.2f} q/s |\n")
         f.write("\n")
         f.write(
-            f"ReAct gains **{overall_delta:+.2f} Joint-F1 points** at **{latency_ratio:.2f}×** the mean per-question latency of the single-pass baseline.\n\n"
+            f"ReAct changes Joint F1 by **{overall_delta:+.2f} points** at **{latency_ratio:.2f}×** the mean per-question latency of the single-pass baseline.\n\n"
         )
         f.write(figure("quality_cost", "Quality latency tradeoff"))
         f.write("\n\n")
 
         f.write("## 7. ReAct Quality by Trajectory Length\n\n")
-        f.write("Trajectory length is endogenous: questions reaching many hops are the unresolved/difficult tail, so this is a diagnostic rather than a causal comparison. The baseline column is recomputed on the exact questions in each ReAct hop-count bucket.\n\n")
-        f.write("| ReAct hops | Questions | ReAct Joint F1 | Baseline Joint F1 on same questions |\n| ---: | ---: | ---: | ---: |\n")
+        f.write("Steps are the actions ReAct took after the question's own search; at 0 it answered from the same pages as the baseline. Trajectory length is endogenous: questions reaching many steps are the unresolved/difficult tail, so this is a diagnostic rather than a causal comparison. The baseline column is recomputed on the exact questions in each row.\n\n")
+        f.write("| ReAct steps | Questions | ReAct Joint F1 | Baseline Joint F1 on same questions |\n| ---: | ---: | ---: | ---: |\n")
         for row in hop_summary:
             f.write(
                 f"| {row['hops']} | {row['count']:,} | {row['react_joint_f1']:.2f} | {row['baseline_joint_f1_same_questions']:.2f} |\n"
             )
         f.write("\n")
-        f.write(figure("hops", "ReAct quality by hops"))
+        f.write(figure("hops", "ReAct quality by steps"))
         f.write("\n\n")
 
         f.write("## 8. Interpretation\n\n")
+        improved = sum(deltas_by_type["overall"][key] > 0 for _, key in OFFICIAL_METRICS)
         f.write(
-            f"- ReAct improves **Joint F1 by {overall_delta:.2f} percentage points** overall while improving every official answer/support metric.\n"
+            f"- ReAct changes **Joint F1 by {overall_delta:+.2f} percentage points** and is ahead on {improved} of the {len(OFFICIAL_METRICS)} official metrics.\n"
         )
         f.write(
-            f"- Joint-F1 gains are similar for bridge (**{deltas_by_type['bridge']['joint_f1']:+.2f} pp**) and comparison (**{deltas_by_type['comparison']['joint_f1']:+.2f} pp**) questions, so the improvement is not confined to one HotpotQA subtype.\n"
+            f"- By question type, Joint F1 changes by **{deltas_by_type['bridge']['joint_f1']:+.2f} pp** on bridge questions and by **{deltas_by_type['comparison']['joint_f1']:+.2f} pp** on comparison questions.\n"
         )
         f.write(
-            f"- Complete gold-support exposure increases by **{r_evidence['all_gold_supporting_facts_observed'] - b_evidence['all_gold_supporting_facts_observed']:+.2f} percentage points**, consistent with adaptive retrieval finding useful evidence beyond one-shot retrieval.\n"
+            f"- ReAct saw all gold supporting facts on **{r_evidence['all_gold_supporting_facts_observed']:.2f}%** of the questions and the baseline on **{b_evidence['all_gold_supporting_facts_observed']:.2f}%**: what its own searches add to the question's.\n"
         )
         f.write(
-            f"- ReAct rescues **{answer_outcomes['react_only']:,}** baseline Answer-EM failures while regressing on **{answer_outcomes['baseline_only']:,}**, a net gain of **{answer_outcomes['net_gain']:,}** exactly-correct answers.\n"
+            f"- ReAct answers **{answer_outcomes['react_only']:,}** questions exactly right that the baseline misses, and misses **{answer_outcomes['baseline_only']:,}** that the baseline gets right: **{answer_outcomes['net_gain']:+,}** net.\n"
         )
         f.write(
-            f"- The quality gain has a clear systems cost: mean latency rises from **{b_latency['mean']:.2f}s** to **{r_latency['mean']:.2f}s** per question.\n"
+            f"- The cost: a mean latency of **{r_latency['mean']:.2f}s** per question against **{b_latency['mean']:.2f}s**.\n"
         )
 
 
@@ -1096,7 +1060,7 @@ def compare_results(
 
     baseline_by_id, react_by_id = validate_record_alignment(baseline_data, react_data)
     shared_manifest_settings = validate_manifests(baseline_manifest, react_manifest)
-    protocol_contracts = validate_protocol_contracts(baseline_manifest, react_manifest)
+    settings = validate_settings(baseline_manifest, react_manifest)
 
     question_count = len(baseline_by_id)
     if question_count != int(baseline_manifest.get("dataset_size") or 0):
@@ -1114,7 +1078,7 @@ def compare_results(
         "shared_settings": shared_manifest_settings,
         "baseline_runner": baseline_manifest.get("runner"),
         "react_runner": react_manifest.get("runner"),
-        "protocol_contracts": protocol_contracts,
+        "settings": settings,
     }
 
     b_summary = compute_metrics_by_type(baseline_data)
@@ -1127,6 +1091,8 @@ def compare_results(
     r_latency = latency_summary(react_data)
     b_workload = reranker_workload(baseline_manifest, question_count)
     r_workload = reranker_workload(react_manifest, question_count)
+    b_usage = baseline_manifest.get("usage") or {}
+    r_usage = react_manifest.get("usage") or {}
     hop_summary = react_hop_summary(baseline_by_id, react_by_id)
     deltas_by_type = official_deltas_by_type(baseline_data, react_data)
 
@@ -1169,6 +1135,8 @@ def compare_results(
         r_latency,
         b_workload,
         r_workload,
+        b_usage,
+        r_usage,
         hop_summary,
         deltas_by_type,
     )
@@ -1196,6 +1164,8 @@ def compare_results(
         r_latency,
         b_workload,
         r_workload,
+        b_usage,
+        r_usage,
         hop_summary,
         deltas_by_type,
         baseline_wall,

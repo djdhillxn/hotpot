@@ -8,10 +8,17 @@
 
 # Reader
 model_name: "Qwen/Qwen2.5-7B-Instruct"
+# vLLM fills in what a request leaves out from the model's generation_config.json, and for
+# Qwen2.5 that includes this penalty on tokens already in the prompt or the reply. v1 and v2
+# ran with it unnoticed; it is a setting now. 1.0 turns it off.
+repetition_penalty: 1.05
 
 # Dataset
 dataset_source: "official_json"
-evaluation_split: "validation"  # "test" writes leaderboard predictions only (no gold labels)
+# "validation" is the dev set. "train" is a fixed order of the hard training questions, for
+# comparing variants without touching dev (with --samples 2000); "test" writes leaderboard
+# predictions only (no gold labels).
+evaluation_split: "validation"
 
 # Execution
 concurrency: 64
@@ -28,39 +35,44 @@ dense_query_device: "cuda"
 dense_search: "exact"
 dense_nprobe: 64
 
+# Both systems: the cross-encoder scores the first rerank_top_k pages of a search (v2: 15),
+# and the question's own search shows its best question_top_k pages. The baseline answers
+# from those pages; ReAct starts from them.
+local_reranker_model: "BAAI/bge-reranker-base"
+local_reranker_device: "cuda"
+local_reranker_max_length: 512
+local_reranker_batch_size: 32
+rerank_top_k: 50
+question_top_k: 7
+
 # Both systems: answers of the wrong type for their question (yes/no or not) get one
 # fallback reader call over the full intros of the pages shown, and a copied page
 # title loses its disambiguator (agent/answer_checks.py). Runs report the answers from
 # before the checks, scored, as an ablation.
 answer_checks: true
 
-# Both systems: after answering, one more model call picks the supporting facts from
-# the full intros of every page shown, plus pages named exactly by the answer or the
-# question (agent/citation.py). false keeps each system's own citations; runs with the
-# step also report those, scored, as an ablation.
+# Both systems: a system's own citations stand when they name exactly two pages. Otherwise
+# one more model call picks the supporting facts from the full intros of every page shown,
+# plus pages named exactly by the answer or the question (agent/citation.py). false always
+# keeps the system's own citations; runs with the step also report those, scored, as an
+# ablation.
 citation_step: true
 
-# Cross-encoder reranker shared by both systems
-local_reranker_model: "BAAI/bge-reranker-base"
-local_reranker_device: "cuda"
-local_reranker_max_length: 512
-local_reranker_batch_size: 32
+# Both systems: vote_samples sampled answers, each reading the pages in its own order, vote
+# on the pages that matter; vote_final_samples more read only those; the majority answer
+# wins, with the citations of the samples that gave it (agent/vote.py). Takes the place of
+# the fallback reader, the answer checks and the citation step.
+voting: false
+vote_samples: 5
+vote_final_samples: 10
+vote_shuffle: true
 
-# Single-pass RAG baseline
-baseline_rerank_top_k: 15
-baseline_top_k: 7
-
-# ReAct agent
+# ReAct agent: each search of its own shows its best pages_per_search pages not shown yet
 max_tool_steps: 7
-react_top_k: 15
-local_rerank_page_count: 4
-max_evidence_snippets: 12
-max_evidence_chars: 6000
-max_observation_chars: 6000
+pages_per_search: 3
 use_graph_expansion: false
 graph_focus_doc_count: 2
 graph_candidate_quota: 10
-graph_weight_source_sent_score: 2.0
 graph_weight_anchor_overlap: 1.5
 graph_weight_title_overlap: 1.0
 graph_weight_outdegree_penalty: 0.3

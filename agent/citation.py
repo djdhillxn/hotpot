@@ -1,11 +1,15 @@
-"""Separate citation step: pick the supporting sentences once the answer is known.
+"""Supporting facts: a system's own citations, or a separate citation step.
 
-The ReAct agent and the single-pass baseline answer first. One more model call then
-reads the full intro of every page the system was shown, as numbered sentences, and
-picks the evidence for that answer; code maps the numbers back to HotpotQA
-(title, sent_id) pairs. Predicting supporting facts after the answer, conditioned on
-it, follows Quark (Groeneveld et al., EMNLP 2020), and a dedicated supporting-fact
-predictor is also how the original HotpotQA baseline works.
+The ReAct agent and the single-pass baseline cite sentences along with their answer. Every
+HotpotQA question has evidence on exactly two pages, so citations that name two pages stand
+as they are: on v2's dev runs they beat the citation step (Joint F1 59.5 against 51.5 for
+ReAct, 44.7 against 44.2 for the baseline).
+
+For all other answers one more model call reads the full intro of every page the system was
+shown, as numbered sentences, and picks the evidence for that answer; code maps the numbers
+back to HotpotQA (title, sent_id) pairs. Predicting supporting facts after the answer,
+conditioned on it, follows Quark (Groeneveld et al., EMNLP 2020), and a dedicated
+supporting-fact predictor is also how the original HotpotQA baseline works.
 
 Pages whose title is exactly the answer or a multi-word name in the question ("Scott
 Derrickson", "Ed Wood") join the candidates even if the system never opened them. On
@@ -65,14 +69,34 @@ Page: Mother Jones (magazine)
 Reply: {"sentences": [1, 4]}"""
 
 
-def format_citation_request(question, answer, pages):
-    """The user message, and a map from each displayed number to [title, sent_id].
+def _title_key(title):
+    """A title without the differences models make when they copy one: case, commas,
+    periods, outer quotes and HTML entities."""
+    text = html.unescape(str(title)).strip().strip("'\"").lower()
+    return " ".join(text.replace(",", "").replace(".", "").split())
+
+
+def split_citations(facts, shown_facts):
+    """Split a system's own [title, sent_id] citations into those that name a sentence it
+    was shown, with the page's exact title, and those that do not."""
+    shown = {(_title_key(title), sent_id): [title, sent_id] for title, sent_id in shown_facts}
+    valid, invalid = [], []
+    for title, sent_id in facts:
+        fact = shown.get((_title_key(title), sent_id))
+        if fact is None:
+            invalid.append([title, sent_id])
+        elif fact not in valid:
+            valid.append(fact)
+    return valid, invalid
+
+
+def number_sentences(pages):
+    """Pages as numbered sentences, and a map from each number to [title, sent_id].
 
     pages: [(title, [sentence, ...]), ...], each page's full intro in HotpotQA order
     (list index = sent_id). HTML entities from the corpus are decoded for display only.
     """
-    lines = [f"Question: {question}", f"Answer: {answer}"]
-    numbered = {}
+    lines, numbered = [], {}
     for title, sentences in pages:
         lines.append(f"Page: {html.unescape(str(title))}")
         for sent_id, sentence in enumerate(sentences):
@@ -81,6 +105,12 @@ def format_citation_request(question, answer, pages):
                 numbered[len(numbered) + 1] = [title, sent_id]
                 lines.append(f"[{len(numbered)}] {text}")
     return "\n".join(lines), numbered
+
+
+def format_citation_request(question, answer, pages):
+    """The user message, and number_sentences()'s map."""
+    text, numbered = number_sentences(pages)
+    return f"Question: {question}\nAnswer: {answer}\n{text}", numbered
 
 
 def parse_citation_output(text, numbered):
@@ -201,19 +231,23 @@ def add_title_pages(pages, toolset, question, answer, limit=MAX_ADDED_PAGES):
 
 
 def add_citation_step(state, llm, toolset):
-    """Re-cite a finished run's answer with the citation step.
+    """Give a finished run its supporting facts, with one more model call where needed.
 
-    The candidates are the pages whose sentences the system was shown, in the order it
-    first saw them, each with its full intro from toolset.page_sentences(title), plus up
-    to MAX_ADDED_PAGES pages named exactly by the answer or the question (when the toolset
-    can find pages by title). Those sentences join observed_supporting_facts, since this
-    call shows them. The system's own citations move to state["agent_supporting_facts"];
-    the step's choice becomes predicted_supporting_facts unless it returns nothing usable,
-    in which case the system's own citations stand. Skipped when there is no answer or the
+    The system's own citations stand, and no call is made, when they name exactly two pages.
+    Otherwise the step chooses among the pages whose sentences the system was shown, in the
+    order it first saw them, each with its full intro from toolset.page_sentences(title),
+    plus up to MAX_ADDED_PAGES pages named exactly by the answer or the question (when the
+    toolset can find pages by title). Those sentences join observed_supporting_facts, since
+    this call shows them. The system's own citations move to state["agent_supporting_facts"];
+    the step's choice becomes predicted_supporting_facts unless it returns nothing usable, in
+    which case the system's own citations stand. Skipped when there is no answer or the
     toolset cannot return full pages (live Wikipedia).
     """
     answer = state.get("final_answer")
-    if getattr(toolset, "page_sentences", None) is None or not answer:
+    own = list(state.get("predicted_supporting_facts") or [])
+    if len({title for title, _ in own}) == 2 or not answer:
+        return state
+    if getattr(toolset, "page_sentences", None) is None:
         return state
     pages, added = add_title_pages(shown_pages(state, toolset), toolset, state["question"], answer)
     if not pages:
@@ -225,7 +259,7 @@ def add_citation_step(state, llm, toolset):
     state["observed_supporting_facts"] = observed + [
         fact for fact in citation.pop("shown_facts") if fact not in observed
     ]
-    state["agent_supporting_facts"] = list(state.get("predicted_supporting_facts") or [])
+    state["agent_supporting_facts"] = own
     state["citation"] = citation
     if citation["supporting_facts"]:
         state["predicted_supporting_facts"] = citation["supporting_facts"]

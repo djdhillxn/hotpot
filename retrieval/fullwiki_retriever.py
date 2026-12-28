@@ -109,32 +109,11 @@ def reciprocal_rank_fusion(sparse_hits, dense_hits, rrf_k=60):
     return output
 
 
-def _page_sentences(documents, backend, title):
-    """A page's full intro: from documents a session already fetched, else looked up by title.
-
-    The fetched copy comes first because get_doc_by_title cleans up model-written queries
-    (it strips quotes), which can miss real titles such as '"Weird Al" Yankovic'.
-    """
-    for document in documents:
-        if document.get("title") == title:
-            return list(document.get("sentences") or [])
-    doc = backend.get_doc_by_title(title)
-    return list(doc.get("sentences") or []) if doc else None
-
-
-def _find_page(backend, title):
-    """The page whose title is exactly `title` (any case), as {"title", "sentences"}, or None."""
-    doc = backend.get_doc_by_title(title)
-    if not doc or not doc.get("sentences"):
-        return None
-    return {"title": doc["title"], "sentences": list(doc["sentences"])}
-
-
 class FullWikiSearchBackend:
     """Shared read-only global retrieval backend.
 
     Load this once per benchmark process. Per-question state lives in lightweight
-    FullWikiRetriever sessions created via create_session().
+    FullWikiSession objects created via create_session().
     """
 
     def __init__(
@@ -674,81 +653,9 @@ class FullWikiSearchBackend:
         scores, latency = self.local_reranker.score_pairs(pairs)
         return [float(score) for score in scores], latency, estimated_truncated
 
-    def score_document_sentences(self, query_context, documents):
-        """Score every non-empty sentence in the supplied pages, preserving sentence IDs."""
-        if self.local_reranker is None:
-            raise RuntimeError("Local reranker is not configured on this FullWiki backend.")
-
-        all_pairs = []
-        pair_meta = []
-        for document in documents or []:
-            doc_id = str(document.get("doc_id", document.get("id", "")))
-            title = str(document.get("title", "")).strip()
-            for sent_id, text in enumerate(document.get("sentences", [])):
-                clean_text = str(text).strip()
-                if not clean_text:
-                    continue
-                all_pairs.append((str(query_context), f"{title}: {clean_text}"))
-                pair_meta.append((doc_id, int(sent_id)))
-
-        scores_by_doc = {
-            str(document.get("doc_id", document.get("id", ""))): {}
-            for document in documents or []
-        }
-        if not all_pairs:
-            return scores_by_doc, 0.0, 0
-
-        scores, latency = self.local_reranker.score_pairs(all_pairs)
-        for (doc_id, sent_id), score in zip(pair_meta, scores):
-            scores_by_doc.setdefault(doc_id, {})[sent_id] = float(score)
-        return scores_by_doc, latency, len(all_pairs)
-
-    def create_session(
-        self,
-        search_top_k=15,
-        local_rerank_page_count=4,
-        max_evidence_snippets=12,
-        max_evidence_chars=6000,
-        max_observation_chars=6000,
-        duplicate_search_guard=False,
-        question=None,
-        use_graph_expansion=False,
-        graph_focus_doc_count=2,
-        graph_candidate_quota=10,
-        graph_weight_source_sent_score=2.0,
-        graph_weight_anchor_overlap=1.5,
-        graph_weight_title_overlap=1.0,
-        graph_weight_outdegree_penalty=0.3,
-    ):
-        return FullWikiRetriever(
-            self,
-            search_top_k=search_top_k,
-            local_rerank_page_count=local_rerank_page_count,
-            max_evidence_snippets=max_evidence_snippets,
-            max_evidence_chars=max_evidence_chars,
-            max_observation_chars=max_observation_chars,
-            duplicate_search_guard=duplicate_search_guard,
-            question=question,
-            use_graph_expansion=use_graph_expansion,
-            graph_focus_doc_count=graph_focus_doc_count,
-            graph_candidate_quota=graph_candidate_quota,
-            graph_weight_source_sent_score=graph_weight_source_sent_score,
-            graph_weight_anchor_overlap=graph_weight_anchor_overlap,
-            graph_weight_title_overlap=graph_weight_title_overlap,
-            graph_weight_outdegree_penalty=graph_weight_outdegree_penalty,
-        )
-
-    def create_baseline_session(self, rerank_top_k=15, output_top_k=7):
-        """Create the one-search RAG + page-reranker baseline session.
-
-        The baseline shares first-stage retrieval and the page-level cross-encoder
-        with ReAct, but deliberately has no sentence reranker, lookup, or memory.
-        """
-        return FullWikiRerankedBaselineRetriever(
-            self,
-            rerank_top_k=rerank_top_k,
-            output_top_k=output_top_k,
-        )
+    def create_session(self, question, **options):
+        """One question's FullWikiSession; options are its settings."""
+        return FullWikiSession(self, question, **options)
 
     def describe(self):
         return {
@@ -769,1195 +676,227 @@ class FullWikiSearchBackend:
         }
 
 
-class FullWikiRerankedBaselineRetriever:
-    """One-retrieval, one-generation FullWiki RAG + page-reranker session.
+class FullWikiSession:
+    """One question's searches over the shared backend, and the pages they showed.
 
-    Contract:
-    - Retrieve/hydrate ``rerank_top_k`` documents from the shared FullWiki backend.
-    - Score each hydrated document exactly once with the page-level cross-encoder.
-    - Expose the top ``output_top_k`` reranked documents in full, preserving the
-      original HotpotQA sentence IDs.
-    - No sentence-level reranking, persistent memory, lookup, or second search.
+    Both systems open with search(question), which shows the question's own question_top_k
+    best pages, scored against the question alone. The single-pass baseline
+    (pages_per_search=0) stops there. Every later search, made only by the ReAct agent, is
+    scored against the question and the search together and shows its pages_per_search best
+    pages that are not shown yet; a page whose title is exactly the search comes first.
+
+    A page is always shown whole, each sentence with its HotpotQA sentence ID, so the
+    session's memory is simply the list of pages it has shown.
     """
-
-    def __init__(self, backend, rerank_top_k=15, output_top_k=7):
-        self.backend = backend
-        self.rerank_top_k = int(rerank_top_k)
-        self.output_top_k = int(output_top_k)
-        if self.rerank_top_k < 1:
-            raise ValueError("rerank_top_k must be >= 1")
-        if self.output_top_k < 1:
-            raise ValueError("output_top_k must be >= 1")
-        if self.output_top_k > self.rerank_top_k:
-            raise ValueError("output_top_k cannot exceed rerank_top_k")
-        if getattr(self.backend, "local_reranker", None) is None:
-            raise RuntimeError(
-                "The single-pass reranked baseline requires a configured page-level local reranker."
-            )
-        if not hasattr(self.backend, "score_page_documents"):
-            raise RuntimeError("FullWiki backend does not provide page-level reranking.")
-        self.reset()
-
-    def reset(self):
-        self.current_title = None
-        self.current_document = None
-        self.last_result = None
-        self.visited_pages = []
-        self.shown_pages = []
-
-    @property
-    def current_page_title(self):
-        return self.current_title
-
-    def page_sentences(self, title):
-        """A page's full intro, indexed by HotpotQA sent_id (None if unknown)."""
-        return _page_sentences(self.shown_pages, self.backend, title)
-
-    def find_page(self, title):
-        """The page whose title is exactly `title` (any case), as {"title", "sentences"}, or None."""
-        return _find_page(self.backend, title)
-
-    @staticmethod
-    def _logged_hit(hit):
-        return {
-            "doc_id": str(hit.get("doc_id", hit.get("id", ""))),
-            "title": hit.get("title"),
-            "rank": hit.get("rank"),
-            "bm25_rank": hit.get("bm25_rank"),
-            "bm25_score": hit.get("bm25_score"),
-            "dense_rank": hit.get("dense_rank"),
-            "dense_score": hit.get("dense_score"),
-            "fused_score": hit.get("fused_score"),
-            "sentences": [
-                {"sent_id": sent_id, "text": str(text)}
-                for sent_id, text in enumerate(hit.get("sentences", []))
-            ],
-        }
-
-    @staticmethod
-    def _visible_sentences(hit):
-        return [
-            {"sent_id": int(sent_id), "text": str(text).strip()}
-            for sent_id, text in enumerate(hit.get("sentences", []))
-            if str(text).strip()
-        ]
-
-    def search(self, query):
-        query = str(query).strip().strip("'\"")
-        if not query:
-            return "Observation: Search query cannot be empty."
-
-        result = self.backend.search(query, top_k=self.rerank_top_k)
-        hits = [dict(hit) for hit in result.get("hits", [])]
-        raw_logged_hits = [self._logged_hit(hit) for hit in hits]
-        if not hits:
-            self.last_result = {
-                "action": "search",
-                "query": query,
-                "status": "not_found",
-                "retriever": result.get("mode"),
-                "candidate_k": result.get("candidate_k"),
-                "rerank_top_k": self.rerank_top_k,
-                "output_top_k": self.output_top_k,
-                "hits": [],
-                "retrieved_hits": raw_logged_hits,
-                "local_reranked_hits": [],
-                "local_page_pair_count": 0,
-                "page_pair_estimated_truncations": 0,
-                "latency_ms": result.get("latency_ms", {}),
-                "title": None,
-                "sentences": [],
-            }
-            return f"Observation: FullWiki retrieval found no document for '{query}'."
-
-        page_scores, page_latency, estimated_truncated = self.backend.score_page_documents(
-            query, hits
-        )
-        if len(page_scores) != len(hits):
-            raise RuntimeError(
-                f"Page reranker returned {len(page_scores)} scores for {len(hits)} pages."
-            )
-
-        ranked_pages = []
-        for hit, score in zip(hits, page_scores):
-            row = dict(hit)
-            row["retrieval_rank"] = hit.get("rank")
-            row["local_rerank_score"] = float(score)
-            ranked_pages.append(row)
-        ranked_pages.sort(key=lambda hit: (
-            -float(hit["local_rerank_score"]),
-            int(hit.get("retrieval_rank") or 10**9),
-            str(hit.get("doc_id", "")),
-        ))
-        for local_rank, hit in enumerate(ranked_pages, 1):
-            hit["local_rerank_rank"] = local_rank
-
-        selected_pages = ranked_pages[: self.output_top_k]
-        exposed_hits = []
-        context_blocks = []
-        for output_rank, page in enumerate(selected_pages, 1):
-            sentences = self._visible_sentences(page)
-            exposed_hits.append({
-                "doc_id": str(page.get("doc_id", "")),
-                "title": page.get("title"),
-                "rank": page.get("retrieval_rank"),
-                "local_rerank_rank": page.get("local_rerank_rank"),
-                "local_rerank_score": page.get("local_rerank_score"),
-                "sentences": sentences,
-            })
-            lines = [f"Retrieved document {output_rank}: {page.get('title')}"]
-            lines.extend(
-                f"[{page.get('title')} | sent {sentence['sent_id']}] {sentence['text']}"
-                for sentence in sentences
-            )
-            context_blocks.append("\n".join(lines))
-
-        self.visited_pages = [
-            page.get("title") for page in selected_pages if page.get("title")
-        ]
-        self.current_document = dict(selected_pages[0]) if selected_pages else None
-        self.current_title = selected_pages[0].get("title") if selected_pages else None
-        self.shown_pages = selected_pages
-
-        local_reranked_hits = [
-            {
-                "doc_id": str(page.get("doc_id", "")),
-                "title": page.get("title"),
-                "retrieval_rank": page.get("retrieval_rank"),
-                "local_rerank_rank": page.get("local_rerank_rank"),
-                "local_rerank_score": page.get("local_rerank_score"),
-                "bm25_rank": page.get("bm25_rank"),
-                "dense_rank": page.get("dense_rank"),
-                "fused_score": page.get("fused_score"),
-            }
-            for page in ranked_pages
-        ]
-        latency_ms = dict(result.get("latency_ms", {}))
-        retrieval_total = float(latency_ms.get("total", 0.0) or 0.0)
-        page_reranker_ms = round(page_latency * 1000, 3)
-        latency_ms["local_page_reranker"] = page_reranker_ms
-        latency_ms["total_with_page_reranker"] = round(retrieval_total + page_reranker_ms, 3)
-
-        self.last_result = {
-            "action": "search",
-            "query": query,
-            "status": "loaded",
-            "retriever": result.get("mode"),
-            "candidate_k": result.get("candidate_k"),
-            "rerank_top_k": self.rerank_top_k,
-            "output_top_k": self.output_top_k,
-            "hits": exposed_hits,
-            "retrieved_hits": raw_logged_hits,
-            "local_reranked_hits": local_reranked_hits,
-            "local_page_pair_count": len(hits),
-            "local_sentence_pair_count": 0,
-            "page_pair_estimated_truncations": int(estimated_truncated),
-            "sentence_reranker_enabled": False,
-            "latency_ms": latency_ms,
-            "title": self.current_title,
-            "sentences": exposed_hits[0]["sentences"] if exposed_hits else [],
-        }
-
-        prefix = (
-            f"Observation: Single-pass FullWiki context with {len(exposed_hits)} "
-            "page-reranked documents.\n"
-        )
-        return prefix + "\n\n".join(context_blocks)
-
-
-class FullWikiRetriever:
-    """Per-question ReAct session with query-local reranking and snippet memory.
-
-    Contract:
-    - Every search has its own local page ranking. Scores never carry across queries.
-    - One current page is selected from that search and lookup always operates on it.
-    - Persistent memory is a bounded set of sentence snippets, independent of current page.
-    """
-
-    CURRENT_PAGE_OBSERVATION_SENTENCES = 3
 
     def __init__(
         self,
         backend,
-        search_top_k=15,
-        local_rerank_page_count=4,
-        max_evidence_snippets=12,
-        max_evidence_chars=6000,
-        max_observation_chars=6000,
-        duplicate_search_guard=False,
-        question=None,
+        question,
+        rerank_top_k=50,
+        question_top_k=7,
+        pages_per_search=3,
         use_graph_expansion=False,
         graph_focus_doc_count=2,
         graph_candidate_quota=10,
-        graph_weight_source_sent_score=2.0,
         graph_weight_anchor_overlap=1.5,
         graph_weight_title_overlap=1.0,
         graph_weight_outdegree_penalty=0.3,
     ):
         self.backend = backend
-        self.search_top_k = int(search_top_k)
-        requested_local_rerank_pages = int(local_rerank_page_count)
-        self.max_evidence_snippets = int(max_evidence_snippets)
-        self.max_evidence_chars = int(max_evidence_chars)
-        self.max_observation_chars = int(max_observation_chars)
-        self.duplicate_search_guard = bool(duplicate_search_guard)
-        self.question = str(question).strip() if question is not None else None
+        self.question = str(question).strip()
+        self.rerank_top_k = int(rerank_top_k)
+        self.question_top_k = int(question_top_k)
+        self.pages_per_search = int(pages_per_search)
         self.use_graph_expansion = bool(use_graph_expansion)
         self.graph_focus_doc_count = int(graph_focus_doc_count)
         self.graph_candidate_quota = int(graph_candidate_quota)
-        self.graph_w_src = float(graph_weight_source_sent_score)
         self.graph_w_anchor = float(graph_weight_anchor_overlap)
         self.graph_w_title = float(graph_weight_title_overlap)
         self.graph_w_outdegree = float(graph_weight_outdegree_penalty)
+        if not 1 <= self.question_top_k <= self.rerank_top_k:
+            raise ValueError("question_top_k must be between 1 and rerank_top_k")
+        if not 0 <= self.pages_per_search <= self.rerank_top_k:
+            raise ValueError("pages_per_search must be between 0 and rerank_top_k")
+        if getattr(backend, "local_reranker", None) is None:
+            raise RuntimeError("FullWiki sessions need the backend's page reranker.")
+        self.reset()
 
-        if self.search_top_k < 1:
-            raise ValueError("search_top_k must be >= 1")
-        if requested_local_rerank_pages < 1:
-            raise ValueError("local_rerank_page_count must be >= 1")
-        # A small search_top_k is useful for tests/debugging; the production
-        # configuration remains exactly 4 of 15. Never ask the sentence stage
-        # to open more pages than this search actually hydrated.
-        self.local_rerank_page_count = min(requested_local_rerank_pages, self.search_top_k)
-        if self.max_evidence_snippets < 1:
-            raise ValueError("max_evidence_snippets must be >= 1")
-        if self.max_evidence_chars < 1:
-            raise ValueError("max_evidence_chars must be >= 1")
-        if self.max_observation_chars < 1:
-            raise ValueError("max_observation_chars must be >= 1")
-
-        reranker = getattr(self.backend, "local_reranker", None)
-        self.use_local_reranking = (
-            reranker is not None
-            and bool(self.question)
-            and hasattr(self.backend, "score_page_documents")
-            and hasattr(self.backend, "score_document_sentences")
-        )
-
-        self.current_title = None
-        self.current_document = None
+    def reset(self):
+        self.shown = []  # every page shown so far, in the order it was shown
+        self.current_page_title = None  # the best page of the latest search
         self.last_result = None
-        self.visited_pages = []
-
-        # Cheap per-question metadata archive. Cross-query raw CE scores are never
-        # used to rank this archive or to select the current page.
-        self._evidence_archive = {}
-        self._archive_order = 0
-
-        # Sentence-level persistent evidence memory.
-        self._snippet_archive = {}
-        self._snippet_order = 0
-        self._active_snippet_keys = []
-        self._active_memory_context = ""
-        self._active_memory_hits = []
-
-        # Documents behind the active snippets, in memory order: graph expansion's focus
-        # pages and a telemetry count. They never control current-page selection or lookup.
-        self._evidence_doc_ids = []
-        self._evidence_doc_id_set = set()
-
-        self._seen_search_queries = {}
-        self._lookup_keyword = None
-        self._lookup_matches = []
-        self._lookup_index = 0
 
     @property
-    def current_page_title(self):
-        return self.current_title
+    def visited_pages(self):
+        return [page["title"] for page in self.shown]
 
     def page_sentences(self, title):
-        """A page's full intro, indexed by HotpotQA sent_id (None if unknown)."""
-        return _page_sentences(
-            (entry["document"] for entry in self._evidence_archive.values()), self.backend, title
-        )
+        """A page's full intro, indexed by HotpotQA sent_id (None if unknown).
+
+        Pages already shown come first because get_doc_by_title cleans up model-written
+        queries (it strips quotes), which can miss real titles such as '"Weird Al" Yankovic'.
+        """
+        for page in self.shown:
+            if page["title"] == title:
+                return list(page["sentences"])
+        page = self.backend.get_doc_by_title(title)
+        return list(page.get("sentences") or []) if page else None
 
     def find_page(self, title):
         """The page whose title is exactly `title` (any case), as {"title", "sentences"}, or None."""
-        return _find_page(self.backend, title)
-
-    @property
-    def evidence_archive_count(self):
-        return len(self._evidence_archive)
-
-    @property
-    def evidence_snippet_archive_count(self):
-        return len(self._snippet_archive)
-
-    @property
-    def evidence_snippet_count(self):
-        return len(self._active_snippet_keys)
-
-    @property
-    def evidence_document_count(self):
-        return len(self._evidence_doc_ids)
-
-    def reset(self):
-        self.current_title = None
-        self.current_document = None
-        self.last_result = None
-        self.visited_pages = []
-        self._evidence_archive = {}
-        self._archive_order = 0
-        self._snippet_archive = {}
-        self._snippet_order = 0
-        self._active_snippet_keys = []
-        self._active_memory_context = ""
-        self._active_memory_hits = []
-        self._evidence_doc_ids = []
-        self._evidence_doc_id_set = set()
-        self._seen_search_queries = {}
-        self._lookup_keyword = None
-        self._lookup_matches = []
-        self._lookup_index = 0
+        page = self.backend.get_doc_by_title(title)
+        if not page or not page.get("sentences"):
+            return None
+        return {"title": page["title"], "sentences": list(page["sentences"])}
 
     @staticmethod
-    def _normalize_query(query):
-        return " ".join(str(query).strip().strip("'\"").lower().split())
+    def _normalize(text):
+        return " ".join(str(text).strip().strip("'\"").lower().split())
 
-    @staticmethod
-    def _normalize_title(title):
-        return " ".join(str(title).strip().lower().split())
+    def _add_exact_title_page(self, query, hits):
+        """Make sure the page titled exactly like the search is a candidate. It takes the last
+        candidate's place, so the reranker never scores more than rerank_top_k pages."""
+        wanted = self._normalize(query)
+        if any(self._normalize(hit["title"]) == wanted for hit in hits):
+            return hits, False
+        page = self.backend.get_doc_by_title(query)
+        if not page or page["doc_id"] in {hit["doc_id"] for hit in hits}:
+            return hits, False
+        page = {**page, "rank": max((hit["rank"] for hit in hits), default=0) + 1}
+        return hits[: self.rerank_top_k - 1] + [page], True
 
-    @staticmethod
-    def _raw_logged_hit(hit):
-        return {
-            "doc_id": str(hit.get("doc_id", hit.get("id", ""))),
-            "title": hit.get("title"),
-            "rank": hit.get("rank"),
-            "bm25_rank": hit.get("bm25_rank"),
-            "bm25_score": hit.get("bm25_score"),
-            "dense_rank": hit.get("dense_rank"),
-            "dense_score": hit.get("dense_score"),
-            "fused_score": hit.get("fused_score"),
-            "sentences": [
-                {"sent_id": sent_id, "text": str(text)}
-                for sent_id, text in enumerate(hit.get("sentences", []))
-            ],
-        }
-
-    @staticmethod
-    def _snippet_key(doc_id, sent_id):
-        return (str(doc_id), int(sent_id))
-
-    def _local_query_context(self, query):
-        query = str(query).strip()
-        if self._normalize_query(query) == self._normalize_query(self.question):
-            return self.question
-        return f"Question: {self.question}\nCurrent search: {query}"
-
-    def _archive_search_document(self, hit, query, local_score=None, local_rank=None, sentence_scores=None):
-        doc_id = str(hit.get("doc_id", hit.get("id", "")))
-        entry = self._evidence_archive.get(doc_id)
-        if entry is None:
-            self._archive_order += 1
-            entry = {
-                "document": dict(hit),
-                "first_seen_order": self._archive_order,
-                "first_seen_query": query,
-                "search_history": [],
-                "latest_sentence_scores": {},
-            }
-            self._evidence_archive[doc_id] = entry
-        else:
-            entry["document"] = dict(hit)
-
-        entry["search_history"].append({
-            "query": query,
-            "retrieval_rank": hit.get("retrieval_rank", hit.get("rank")),
-            "local_page_rank": local_rank,
-            "local_page_score": float(local_score) if local_score is not None else None,
-        })
-        if sentence_scores is not None:
-            entry["latest_sentence_scores"] = {
-                int(sent_id): float(score) for sent_id, score in sentence_scores.items()
-            }
-
-    def _upsert_search_snippet(self, candidate, query):
-        key = self._snippet_key(candidate["doc_id"], candidate["sent_id"])
-        self._snippet_order += 1
-        entry = self._snippet_archive.get(key)
-        if entry is None:
-            entry = {
-                "doc_id": str(candidate["doc_id"]),
-                "title": candidate["title"],
-                "sent_id": int(candidate["sent_id"]),
-                "text": candidate["text"],
-                "source": "search",
-                "best_local_sentence_rank": int(candidate["local_sentence_rank"]),
-                "best_local_page_rank": int(candidate["local_page_rank"]),
-                "first_seen_order": self._snippet_order,
-                "last_seen_order": self._snippet_order,
-                "first_seen_query": query,
-                "last_seen_query": query,
-                "last_local_score": float(candidate["score"]),
-                "search_count": 1,
-                "lookup_count": 0,
-            }
-            self._snippet_archive[key] = entry
-            return key
-
-        entry["last_seen_order"] = self._snippet_order
-        entry["last_seen_query"] = query
-        entry["last_local_score"] = float(candidate["score"])
-        entry["search_count"] = int(entry.get("search_count", 0)) + 1
-        entry["best_local_sentence_rank"] = min(
-            int(entry.get("best_local_sentence_rank", candidate["local_sentence_rank"])),
-            int(candidate["local_sentence_rank"]),
-        )
-        entry["best_local_page_rank"] = min(
-            int(entry.get("best_local_page_rank", candidate["local_page_rank"])),
-            int(candidate["local_page_rank"]),
-        )
-        return key
-
-    def _upsert_lookup_snippet(self, sent_id, text, keyword):
-        doc_id = str(self.current_document.get("doc_id", self.current_document.get("id", "")))
-        key = self._snippet_key(doc_id, sent_id)
-        self._snippet_order += 1
-        entry = self._snippet_archive.get(key)
-        if entry is None:
-            entry = {
-                "doc_id": doc_id,
-                "title": self.current_title,
-                "sent_id": int(sent_id),
-                "text": str(text),
-                "source": "lookup",
-                "best_local_sentence_rank": None,
-                "best_local_page_rank": None,
-                "first_seen_order": self._snippet_order,
-                "last_seen_order": self._snippet_order,
-                "first_seen_query": f"lookup[{keyword}]",
-                "last_seen_query": f"lookup[{keyword}]",
-                "last_local_score": None,
-                "search_count": 0,
-                "lookup_count": 1,
-            }
-            self._snippet_archive[key] = entry
-        else:
-            entry["source"] = "lookup"
-            entry["last_seen_order"] = self._snippet_order
-            entry["last_seen_query"] = f"lookup[{keyword}]"
-            entry["lookup_count"] = int(entry.get("lookup_count", 0)) + 1
-        return key
-
-    @staticmethod
-    def _memory_sort_key(item):
-        key, entry = item
-        if entry.get("source") == "lookup":
-            return (
-                0,
-                -int(entry.get("lookup_count", 0)),
-                -int(entry.get("last_seen_order", 0)),
-                key,
-            )
-        sentence_rank = entry.get("best_local_sentence_rank")
-        page_rank = entry.get("best_local_page_rank")
-        return (
-            1,
-            int(sentence_rank) if sentence_rank is not None else 10**9,
-            int(page_rank) if page_rank is not None else 10**9,
-            -int(entry.get("last_seen_order", 0)),
-            key,
-        )
-
-    def _refresh_snippet_memory(self):
-        previous = list(self._active_snippet_keys)
-        previous_set = set(previous)
-        ranked = sorted(self._snippet_archive.items(), key=self._memory_sort_key)
-
-        prefix = (
-            "Active Evidence Memory (bounded sentence snippets; local CE scores are never "
-            "compared across searches):\n"
-        )
-        remaining = max(0, self.max_evidence_chars - len(prefix))
-        active_keys = []
-        rendered_lines = []
-        active_hits = []
-
-        for key, entry in ranked:
-            if len(active_keys) >= self.max_evidence_snippets:
-                break
-            label = f"[{entry['title']} | sent {entry['sent_id']}] "
-            text = str(entry.get("text", ""))
-            line = label + text
-            needed = len(line) + (1 if rendered_lines else 0)
-            if needed > remaining:
-                if not active_keys:
-                    available = max(0, remaining - len(label) - 1)
-                    if available <= 0:
-                        continue
-                    text = text[:available].rstrip()
-                    if len(text) < len(str(entry.get("text", ""))):
-                        text = text.rstrip("…") + "…"
-                    line = label + text
-                    needed = len(line)
-                else:
-                    continue
-
-            active_keys.append(key)
-            rendered_lines.append(line)
-            remaining = max(0, remaining - needed)
-            active_hits.append({
-                "doc_id": entry["doc_id"],
-                "title": entry["title"],
-                "memory_rank": len(active_keys),
-                "memory_source": entry.get("source"),
-                "local_sentence_rank": entry.get("best_local_sentence_rank"),
-                "local_page_rank": entry.get("best_local_page_rank"),
-                "sentences": [{"sent_id": entry["sent_id"], "text": text}],
-            })
-
-        self._active_snippet_keys = active_keys
-        self._active_memory_context = prefix + "\n".join(rendered_lines) if rendered_lines else ""
-        self._active_memory_hits = active_hits
-
-        doc_ids = []
-        for hit in active_hits:
-            if hit["doc_id"] not in doc_ids:
-                doc_ids.append(hit["doc_id"])
-        self._evidence_doc_ids = doc_ids
-        self._evidence_doc_id_set = set(doc_ids)
-
-        for hit in active_hits:
-            title = hit.get("title")
-            if title and title not in self.visited_pages:
-                self.visited_pages.append(title)
-
-        active_set = set(active_keys)
-        added = [key for key in active_keys if key not in previous_set]
-        evicted = [key for key in previous if key not in active_set]
-        return added, evicted, list(active_hits)
-
-    def _snippet_summary(self, key):
-        entry = self._snippet_archive.get(key, {})
-        return {
-            "doc_id": entry.get("doc_id"),
-            "title": entry.get("title"),
-            "sent_id": entry.get("sent_id"),
-            "source": entry.get("source"),
-            "best_local_sentence_rank": entry.get("best_local_sentence_rank"),
-            "best_local_page_rank": entry.get("best_local_page_rank"),
-        }
-
-    def render_active_evidence(self):
-        return self._active_memory_context
-
-    def active_memory_snapshot(self):
-        rows = []
-        for memory_rank, key in enumerate(self._active_snippet_keys, 1):
-            entry = self._snippet_archive.get(key, {})
-            rows.append({
-                "memory_rank": memory_rank,
-                "doc_id": entry.get("doc_id"),
-                "title": entry.get("title"),
-                "sent_id": entry.get("sent_id"),
-                "text": entry.get("text"),
-                "source": entry.get("source"),
-                "best_local_sentence_rank": entry.get("best_local_sentence_rank"),
-                "best_local_page_rank": entry.get("best_local_page_rank"),
-                "first_seen_query": entry.get("first_seen_query"),
-                "last_seen_query": entry.get("last_seen_query"),
-            })
-        return rows
-
-    @staticmethod
-    def _merge_exposed_hits(hits):
-        by_doc = {}
-        order = []
-        seen_sentences = set()
-        for hit in hits:
-            if not hit:
-                continue
-            doc_id = str(hit.get("doc_id", ""))
-            if doc_id not in by_doc:
-                by_doc[doc_id] = {
-                    k: v for k, v in hit.items() if k != "sentences"
-                }
-                by_doc[doc_id]["sentences"] = []
-                order.append(doc_id)
-            for sentence in hit.get("sentences", []):
-                sent_id = int(sentence["sent_id"])
-                key = (doc_id, sent_id)
-                if key in seen_sentences:
-                    continue
-                seen_sentences.add(key)
-                by_doc[doc_id]["sentences"].append({
-                    "sent_id": sent_id,
-                    "text": str(sentence.get("text", "")),
-                })
-        return [by_doc[doc_id] for doc_id in order]
-
-    def _current_page_observation(self, query, current_page, current_sentence_scores, selection_reason):
-        scored = []
-        for sent_id, score in current_sentence_scores.items():
-            sentences = current_page.get("sentences", [])
-            if 0 <= int(sent_id) < len(sentences):
-                text = str(sentences[int(sent_id)]).strip()
-                if text:
-                    scored.append((float(score), int(sent_id), text))
-        scored.sort(key=lambda row: (-row[0], row[1]))
-
-        if not scored:
-            for sent_id, text in enumerate(current_page.get("sentences", [])):
-                clean = str(text).strip()
-                if clean:
-                    scored.append((0.0, sent_id, clean))
-
-        selected = scored[: self.CURRENT_PAGE_OBSERVATION_SENTENCES]
-        current_sentences = [
-            {"sent_id": sent_id, "text": text}
-            for _, sent_id, text in selected
-        ]
-        local_rank = current_page.get("local_rerank_rank")
-        reason_text = "exact-title match" if selection_reason == "exact_title" else "local cross-encoder rank 1"
-        prefix = (
-            f"Observation: FullWiki search '{query}' selected current page [{current_page['title']}] "
-            f"by {reason_text} (local page rank {local_rank}).\n"
-        )
-        lines = [
-            f"[{current_page['title']} | sent {item['sent_id']}] {item['text']}"
-            for item in current_sentences
-        ]
-        observation = prefix + "\n".join(lines)
-        if len(observation) > self.max_observation_chars:
-            observation = observation[: max(0, self.max_observation_chars - 1)].rstrip() + "…"
-        return observation, current_sentences
-
-    def _graph_expand_candidates(self, query, normalized_query, hits):
-        if not (
-            self.use_graph_expansion
-            and hasattr(self.backend, "get_outgoing_edges")
-            and hasattr(self.backend, "get_doc_by_title")
-        ):
-            return hits, []
-
-        focus_titles = []
-        if self.current_title:
-            focus_titles.append(self.current_title)
-        for doc_id in self._evidence_doc_ids[: self.graph_focus_doc_count]:
-            entry = self._evidence_archive.get(doc_id, {})
-            title = entry.get("document", {}).get("title")
-            if title and title not in focus_titles:
-                focus_titles.append(title)
-
-        q_tokens = set(self._normalize_query(self.question).split() + normalized_query.split())
-        candidate_edges = []
-        seen_target_norms = {self._normalize_title(t) for t in self.visited_pages}
-
-        for source_title in focus_titles:
-            source_doc_id = None
-            if hasattr(self.backend, "title_to_doc_id"):
-                source_doc_id = self.backend.title_to_doc_id.get(source_title.lower())
-            sent_scores = {}
-            if source_doc_id and source_doc_id in self._evidence_archive:
-                sent_scores = self._evidence_archive[source_doc_id].get("latest_sentence_scores", {})
-
-            for edge in self.backend.get_outgoing_edges(source_title):
-                target_title = edge["target_title"]
-                if self._normalize_title(target_title) in seen_target_norms:
-                    continue
-                source_sent_id = int(edge.get("source_sent_id", 0))
-                source_sent_score = float(sent_scores.get(source_sent_id, 0.0))
-                anchor_text = edge.get("anchor_text", target_title)
-                anchor_overlap = len(q_tokens & set(self._normalize_title(anchor_text).split()))
-                title_overlap = len(q_tokens & set(self._normalize_title(target_title).split()))
-                outdegree = self.backend.get_target_outdegree(target_title)
-                score = (
-                    self.graph_w_src * source_sent_score
-                    + self.graph_w_anchor * anchor_overlap
-                    + self.graph_w_title * title_overlap
-                    - self.graph_w_outdegree * math.log1p(outdegree)
-                )
-                candidate_edges.append((score, edge))
+    def _add_linked_pages(self, query, hits):
+        """Graph expansion: the best pages linked from the pages in focus (the latest search's
+        best page and the first ones shown) take the place of the last candidates."""
+        focus = [self.current_page_title] + self.visited_pages[: self.graph_focus_doc_count]
+        focus = [title for title in dict.fromkeys(focus) if title]
+        query_words = set(f"{self._normalize(self.question)} {self._normalize(query)}".split())
+        shown = {self._normalize(title) for title in self.visited_pages}
 
         best_by_target = {}
-        for score, edge in candidate_edges:
-            target = edge["target_title"]
-            if target not in best_by_target or score > best_by_target[target][0]:
-                best_by_target[target] = (score, edge)
+        for source in focus:
+            for edge in self.backend.get_outgoing_edges(source):
+                target = edge["target_title"]
+                if self._normalize(target) in shown:
+                    continue
+                score = (
+                    self.graph_w_anchor * len(query_words & set(self._normalize(edge["anchor_text"]).split()))
+                    + self.graph_w_title * len(query_words & set(self._normalize(target).split()))
+                    - self.graph_w_outdegree * math.log1p(self.backend.get_target_outdegree(target))
+                )
+                if target not in best_by_target or score > best_by_target[target][0]:
+                    best_by_target[target] = (score, edge)
 
-        graph_hits = []
-        logs = []
-        existing_ids = {str(hit.get("doc_id", "")) for hit in hits}
+        linked, log = [], []
+        have = {hit["doc_id"] for hit in hits}
         for score, edge in sorted(best_by_target.values(), key=lambda row: row[0], reverse=True):
-            if len(graph_hits) >= self.graph_candidate_quota:
+            if len(linked) >= min(self.graph_candidate_quota, self.rerank_top_k):
                 break
-            graph_doc = self.backend.get_doc_by_title(edge["target_title"])
-            if not graph_doc:
+            page = self.backend.get_doc_by_title(edge["target_title"])
+            if not page or page["doc_id"] in have:
                 continue
-            doc_id = str(graph_doc.get("doc_id", graph_doc.get("id", "")))
-            if doc_id in existing_ids:
-                continue
-            graph_hit = dict(graph_doc)
-            graph_hit.update({
-                "doc_id": doc_id,
-                "rank": len(hits) + len(graph_hits) + 1,
-                "fused_score": 0.5 + float(score),
-                "graph_candidate": True,
+            have.add(page["doc_id"])
+            linked.append({**page, "rank": len(hits) + len(linked) + 1, "graph_candidate": True})
+            log.append({
+                "source_title": edge["source_title"],
+                "source_sent_id": edge["source_sent_id"],
+                "anchor_text": edge["anchor_text"],
+                "target_title": edge["target_title"],
+                "score": round(score, 4),
             })
-            graph_hits.append(graph_hit)
-            existing_ids.add(doc_id)
-            logs.append({
-                "source_title": edge.get("source_title"),
-                "source_sent_id": edge.get("source_sent_id"),
-                "anchor_text": edge.get("anchor_text"),
-                "target_title": edge.get("target_title"),
-                "score": round(float(score), 4),
-            })
+        return hits[: self.rerank_top_k - len(linked)] + linked, log
 
-        if not graph_hits:
-            return hits, logs
-
-        quota = min(len(graph_hits), self.graph_candidate_quota, self.search_top_k)
-        keep = max(0, self.search_top_k - quota)
-        return hits[:keep] + graph_hits[:quota], logs
-
-    def _search_with_local_reranking(
-        self,
-        query,
-        normalized_query,
-        result,
-        hits,
-        raw_logged_hits,
-        title_match_rank,
-        exact_title_injected,
-        graph_expansion_logs,
-    ):
-        local_query = self._local_query_context(query)
-        page_scores, page_latency, estimated_truncated = self.backend.score_page_documents(
-            local_query, hits
-        )
-        if len(page_scores) != len(hits):
-            raise RuntimeError(
-                f"Local reranker returned {len(page_scores)} page scores for {len(hits)} pages."
-            )
-
-        ranked_pages = []
-        for hit, score in zip(hits, page_scores):
-            row = dict(hit)
-            row["retrieval_rank"] = hit.get("rank")
-            row["local_rerank_score"] = float(score)
-            ranked_pages.append(row)
-        ranked_pages.sort(key=lambda hit: (
-            -float(hit["local_rerank_score"]),
-            int(hit.get("retrieval_rank") or 10**9),
-            str(hit.get("doc_id", "")),
-        ))
-        for local_rank, hit in enumerate(ranked_pages, 1):
-            hit["local_rerank_rank"] = local_rank
-
-        exact_match_page = next(
-            (hit for hit in ranked_pages if self._normalize_title(hit["title"]) == normalized_query),
-            None,
-        )
-        if exact_match_page is not None:
-            current_page = exact_match_page
-            selection_reason = "exact_title"
-        else:
-            current_page = ranked_pages[0]
-            selection_reason = "local_rerank"
-
-        # Point 2 invariant: current page is fixed by THIS search only. Memory is
-        # refreshed later and never gets a chance to change this identity.
-        self.current_document = dict(current_page)
-        self.current_title = current_page["title"]
-        self._lookup_keyword = None
-        self._lookup_matches = []
-        self._lookup_index = 0
-        if self.current_title not in self.visited_pages:
-            self.visited_pages.append(self.current_title)
-
-        sentence_pages = list(ranked_pages[: self.local_rerank_page_count])
-        current_doc_id = str(current_page.get("doc_id", ""))
-        if current_doc_id not in {str(page.get("doc_id", "")) for page in sentence_pages}:
-            sentence_pages = [current_page] + sentence_pages[: self.local_rerank_page_count - 1]
-
-        scores_by_doc, sentence_latency, sentence_pair_count = self.backend.score_document_sentences(
-            local_query, sentence_pages
-        )
-
-        sentence_page_ids = {str(page.get("doc_id", "")) for page in sentence_pages}
-        for page in ranked_pages:
-            doc_id = str(page.get("doc_id", ""))
-            self._archive_search_document(
-                page,
-                query=query,
-                local_score=page.get("local_rerank_score"),
-                local_rank=page.get("local_rerank_rank"),
-                sentence_scores=scores_by_doc.get(doc_id) if doc_id in sentence_page_ids else None,
-            )
-
-        local_sentence_candidates = []
-        for page in sentence_pages:
-            doc_id = str(page.get("doc_id", ""))
-            page_sentences = page.get("sentences", [])
-            for sent_id, score in scores_by_doc.get(doc_id, {}).items():
-                if not (0 <= int(sent_id) < len(page_sentences)):
-                    continue
-                text = str(page_sentences[int(sent_id)]).strip()
-                if not text:
-                    continue
-                local_sentence_candidates.append({
-                    "doc_id": doc_id,
-                    "title": page["title"],
-                    "sent_id": int(sent_id),
-                    "text": text,
-                    "score": float(score),
-                    "local_page_rank": int(page["local_rerank_rank"]),
-                })
-
-        local_sentence_candidates.sort(key=lambda item: (
-            -float(item["score"]),
-            int(item["local_page_rank"]),
-            int(item["sent_id"]),
-            str(item["doc_id"]),
-        ))
-        for sentence_rank, candidate in enumerate(local_sentence_candidates, 1):
-            candidate["local_sentence_rank"] = sentence_rank
-            self._upsert_search_snippet(candidate, query)
-
-        added_keys, evicted_keys, active_hits = self._refresh_snippet_memory()
-
-        current_sentence_scores = scores_by_doc.get(current_doc_id, {})
-        observation, current_observation_sentences = self._current_page_observation(
-            query,
-            current_page,
-            current_sentence_scores,
-            selection_reason,
-        )
-        current_observation_hit = {
-            "doc_id": current_doc_id,
-            "title": current_page["title"],
-            "rank": current_page.get("retrieval_rank"),
-            "local_rerank_rank": current_page.get("local_rerank_rank"),
-            "local_rerank_score": current_page.get("local_rerank_score"),
-            "sentences": current_observation_sentences,
-        }
-        exposed_hits = self._merge_exposed_hits([current_observation_hit] + active_hits)
-
-        local_reranked_hits = [
-            {
-                "doc_id": str(page.get("doc_id", "")),
-                "title": page.get("title"),
-                "retrieval_rank": page.get("retrieval_rank"),
-                "local_rerank_rank": page.get("local_rerank_rank"),
-                "local_rerank_score": page.get("local_rerank_score"),
-                "bm25_rank": page.get("bm25_rank"),
-                "dense_rank": page.get("dense_rank"),
-                "fused_score": page.get("fused_score"),
-            }
-            for page in ranked_pages
+    def _rank_pages(self, context, hits):
+        """The candidates by reranker score, each page scored once on its full intro."""
+        scores, latency, truncated = self.backend.score_page_documents(context, hits)
+        ranked = [
+            {**hit, "retrieval_rank": hit["rank"], "local_rerank_score": float(score)}
+            for hit, score in zip(hits, scores, strict=True)
         ]
-        sentence_rerank_pages = [
-            {
-                "doc_id": str(page.get("doc_id", "")),
-                "title": page.get("title"),
-                "local_rerank_rank": page.get("local_rerank_rank"),
-                "sentence_pair_count": len(scores_by_doc.get(str(page.get("doc_id", "")), {})),
-            }
-            for page in sentence_pages
+        ranked.sort(key=lambda page: (-page["local_rerank_score"], page["retrieval_rank"], page["doc_id"]))
+        for rank, page in enumerate(ranked, 1):
+            page["local_rerank_rank"] = rank
+        return ranked, latency, truncated
+
+    def _show(self, page):
+        """Add a page to the ones shown; returns its text and its visible sentences."""
+        self.shown.append(page)
+        sentences = [
+            {"sent_id": sent_id, "text": str(text).strip()}
+            for sent_id, text in enumerate(page["sentences"])
+            if str(text).strip()
         ]
-
-        reranker = getattr(self.backend, "local_reranker", None)
-        reranker_desc = reranker.describe() if reranker is not None and hasattr(reranker, "describe") else None
-
-        self.last_result = {
-            "action": "search",
-            "query": query,
-            "status": "loaded",
-            "retriever": result.get("mode"),
-            "duplicate_query": False,
-            "query_matches_retrieved_title": exact_match_page is not None,
-            "query_title_match_rank": title_match_rank,
-            "exact_title_injected": bool(exact_title_injected),
-            "candidate_k": result.get("candidate_k"),
-            "top_k": result.get("top_k"),
-            "hits": exposed_hits,
-            "retrieved_hits": raw_logged_hits,
-            "local_reranked_hits": local_reranked_hits,
-            "sentence_rerank_pages": sentence_rerank_pages,
-            "current_page": self.current_title,
-            "current_page_doc_id": current_doc_id,
-            "current_page_local_rank": current_page.get("local_rerank_rank"),
-            "current_page_selection_reason": selection_reason,
-            "new_evidence_snippets": [self._snippet_summary(key) for key in added_keys],
-            "evicted_evidence_snippets": [self._snippet_summary(key) for key in evicted_keys],
-            "evidence_snippet_count": self.evidence_snippet_count,
-            "evidence_snippet_archive_count": self.evidence_snippet_archive_count,
-            "evidence_document_count": self.evidence_document_count,
-            "evidence_archive_count": self.evidence_archive_count,
-            "max_evidence_snippets": self.max_evidence_snippets,
-            "max_evidence_chars": self.max_evidence_chars,
-            "memory_policy": "lookup_protected_then_within_search_sentence_rank",
-            "active_memory_snippets": self.active_memory_snapshot(),
-            "local_reranker": reranker_desc,
-            "local_page_pair_count": len(hits),
-            "local_sentence_pair_count": int(sentence_pair_count),
-            "page_pair_estimated_truncations": int(estimated_truncated),
-            "graph_expansion_info": graph_expansion_logs or [],
-            "latency_ms": {
-                **result.get("latency_ms", {}),
-                "local_page_reranker": round(page_latency * 1000, 3),
-                "local_sentence_reranker": round(sentence_latency * 1000, 3),
-                "local_reranker_total": round((page_latency + sentence_latency) * 1000, 3),
-            },
-            "title": self.current_title,
-            "sentences": current_observation_sentences,
-        }
-        self._seen_search_queries[normalized_query] = {
-            "retriever": result.get("mode"),
-            "candidate_k": result.get("candidate_k"),
-            "retrieved_hits": raw_logged_hits,
-            "retrieved_titles": [hit.get("title") for hit in hits],
-            "query_matches_retrieved_title": exact_match_page is not None,
-            "query_title_match_rank": title_match_rank,
-            "exact_title_injected": bool(exact_title_injected),
-        }
-        return observation
-
-    def _search_without_local_reranking(self, query, normalized_query, result, hits, raw_logged_hits):
-        current = dict(hits[0])
-        self.current_document = current
-        self.current_title = current["title"]
-        self._lookup_keyword = None
-        self._lookup_matches = []
-        self._lookup_index = 0
-        if self.current_title not in self.visited_pages:
-            self.visited_pages.append(self.current_title)
-
-        visible = []
-        for sent_id, text in enumerate(current.get("sentences", [])):
-            clean = str(text).strip()
-            if clean:
-                visible.append({"sent_id": sent_id, "text": clean})
-            if len(visible) >= 5:
-                break
-        prefix = f"Observation: FullWiki current page [{self.current_title}].\n"
-        body = "\n".join(
-            f"[{self.current_title} | sent {item['sent_id']}] {item['text']}" for item in visible
-        )
-        observation = (prefix + body)[: self.max_observation_chars]
-        hit = {
-            "doc_id": str(current.get("doc_id", "")),
-            "title": self.current_title,
-            "rank": current.get("rank", 1),
-            "sentences": visible,
-        }
-        self.last_result = {
-            "action": "search",
-            "query": query,
-            "status": "loaded",
-            "retriever": result.get("mode"),
-            "duplicate_query": False,
-            "candidate_k": result.get("candidate_k"),
-            "top_k": result.get("top_k"),
-            "hits": [hit],
-            "retrieved_hits": raw_logged_hits,
-            "title": self.current_title,
-            "sentences": visible,
-            "latency_ms": result.get("latency_ms", {}),
-        }
-        self._seen_search_queries[normalized_query] = {
-            "retriever": result.get("mode"),
-            "candidate_k": result.get("candidate_k"),
-            "retrieved_hits": raw_logged_hits,
-            "retrieved_titles": [hit.get("title") for hit in hits],
-        }
-        return observation
+        lines = [f"Retrieved document {len(self.shown)}: {page['title']}"]
+        lines += [f"[{page['title']} | sent {item['sent_id']}] {item['text']}" for item in sentences]
+        return "\n".join(lines), sentences
 
     def search(self, query):
+        self.last_result = None
         query = str(query).strip().strip("'\"")
-        normalized_query = self._normalize_query(query)
-        if not normalized_query:
+        if not query:
             return "Observation: Search query cannot be empty."
+        own_search = self._normalize(query) == self._normalize(self.question)
 
-        if self.duplicate_search_guard and normalized_query in self._seen_search_queries:
-            previous = self._seen_search_queries[normalized_query]
-            self.last_result = {
-                "action": "search",
-                "query": query,
-                "status": "duplicate_query",
-                "retriever": previous.get("retriever"),
-                "duplicate_query": True,
-                "candidate_k": previous.get("candidate_k"),
-                "top_k": self.search_top_k,
-                "hits": [],
-                "retrieved_hits": previous.get("retrieved_hits", []),
-                "evidence_snippet_count": self.evidence_snippet_count,
-                "max_evidence_snippets": self.max_evidence_snippets,
-                "latency_ms": {"total": 0.0},
-                "title": self.current_title,
-                "sentences": [],
-            }
-            return f"Observation: The search query '{query}' was already performed earlier in this session."
+        result = self.backend.search(query, top_k=self.rerank_top_k)
+        hits, exact_title_injected, links = list(result["hits"]), False, []
+        if not own_search:  # the question's own search gives both systems the same pages
+            hits, exact_title_injected = self._add_exact_title_page(query, hits)
+            if self.use_graph_expansion and hits:
+                hits, links = self._add_linked_pages(query, hits)
+        context = query if own_search else f"Question: {self.question}\nCurrent search: {query}"
+        ranked, rerank_latency, truncated = self._rank_pages(context, hits)
 
-        result = self.backend.search(query, top_k=self.search_top_k)
-        hits = [dict(hit) for hit in result.get("hits", [])]
-        raw_logged_hits = [self._raw_logged_hit(hit) for hit in hits]
-        title_match_rank = next(
-            (hit.get("rank") for hit in hits if self._normalize_title(hit.get("title", "")) == normalized_query),
-            None,
-        )
-        exact_title_injected = False
+        wanted = None if own_search else self._normalize(query)
+        best = sorted(ranked, key=lambda page: self._normalize(page["title"]) != wanted)
+        limit = self.question_top_k if own_search else self.pages_per_search
+        already = {page["doc_id"] for page in self.shown}
+        new_pages = [page for page in best if page["doc_id"] not in already][:limit]
+        shown_before = [page["title"] for page in best[:limit] if page["doc_id"] in already]
+        self.current_page_title = best[0]["title"] if best else None
 
-        # Keep Point 4's future fast-path separate. We still allow exact-title
-        # injection after first-stage retrieval, but it occupies one of the 15
-        # local-reranker slots instead of creating a 16th pair.
-        if self.use_local_reranking and title_match_rank is None and hasattr(self.backend, "get_doc_by_title"):
-            direct_doc = self.backend.get_doc_by_title(query)
-            if direct_doc:
-                direct_id = str(direct_doc.get("doc_id", direct_doc.get("id", "")))
-                existing_ids = {str(hit.get("doc_id", "")) for hit in hits}
-                if direct_id not in existing_ids:
-                    direct_hit = dict(direct_doc)
-                    direct_hit["doc_id"] = direct_id
-                    direct_hit["rank"] = (max([int(hit.get("rank") or 0) for hit in hits] or [0]) + 1)
-                    direct_hit.setdefault("bm25_rank", None)
-                    direct_hit.setdefault("bm25_score", None)
-                    direct_hit.setdefault("dense_rank", None)
-                    direct_hit.setdefault("dense_score", None)
-                    direct_hit.setdefault("fused_score", None)
-                    if len(hits) >= self.search_top_k:
-                        hits = hits[: self.search_top_k - 1] + [direct_hit]
-                    else:
-                        hits.append(direct_hit)
-                    title_match_rank = direct_hit["rank"]
-                    exact_title_injected = True
+        blocks, shown_hits = [], []
+        for page in new_pages:
+            text, sentences = self._show(page)
+            blocks.append(text)
+            shown_hits.append({
+                "doc_id": page["doc_id"],
+                "title": page["title"],
+                "local_rerank_rank": page["local_rerank_rank"],
+                "sentences": sentences,
+            })
 
-        graph_expansion_logs = []
-        if hits:
-            hits, graph_expansion_logs = self._graph_expand_candidates(query, normalized_query, hits)
-            hits = hits[: self.search_top_k]
-
-        if not hits:
-            self.last_result = {
-                "action": "search",
-                "query": query,
-                "status": "not_found",
-                "retriever": result.get("mode"),
-                "duplicate_query": False,
-                "candidate_k": result.get("candidate_k"),
-                "top_k": result.get("top_k"),
-                "hits": [],
-                "retrieved_hits": raw_logged_hits,
-                "evidence_snippet_count": self.evidence_snippet_count,
-                "max_evidence_snippets": self.max_evidence_snippets,
-                "latency_ms": result.get("latency_ms", {}),
-                "title": None,
-                "sentences": [],
-            }
-            self._seen_search_queries[normalized_query] = dict(
-                self.last_result,
-                retrieved_titles=[],
-            )
-            return f"Observation: FullWiki retrieval found no document for '{query}'."
-
-        if self.use_local_reranking:
-            return self._search_with_local_reranking(
-                query,
-                normalized_query,
-                result,
-                hits,
-                raw_logged_hits,
-                title_match_rank,
-                exact_title_injected,
-                graph_expansion_logs,
-            )
-        return self._search_without_local_reranking(
-            query, normalized_query, result, hits, raw_logged_hits
-        )
-
-    def lookup(self, keyword):
-        """Classic ReAct lookup over the current page, independent of memory.
-
-        Repeating lookup with the same keyword advances through matching sentences
-        on the same current page. A successful lookup promotes the exact matched
-        sentence into persistent snippet memory, but memory never gates lookup.
-        """
-        keyword_raw = str(keyword).strip().strip("'\"")
-        keyword_clean = keyword_raw.lower()
-        if not keyword_clean:
-            return "Observation: Lookup keyword cannot be empty."
-
-        if not self.current_document or not self.current_title:
-            self.last_result = {
-                "action": "lookup",
-                "query": keyword_raw,
-                "status": "no_current_page",
-                "title": None,
-                "sentences": [],
-                "hits": [],
-            }
-            return "Observation: No FullWiki document currently loaded. Perform a `search` first."
-
-        if self._lookup_keyword != keyword_clean:
-            self._lookup_keyword = keyword_clean
-            self._lookup_matches = []
-            self._lookup_index = 0
-            for sent_id, text in enumerate(self.current_document.get("sentences", [])):
-                if keyword_clean in str(text).lower():
-                    self._lookup_matches.append({"sent_id": sent_id, "text": str(text)})
-
-        if self._lookup_index >= len(self._lookup_matches):
-            self.last_result = {
-                "action": "lookup",
-                "query": keyword_raw,
-                "status": "no_more_results",
-                "title": self.current_title,
-                "sentences": [],
-                "hits": [],
-                "lookup_result_index": self._lookup_index,
-                "lookup_result_count": len(self._lookup_matches),
-            }
-            if self._lookup_matches:
-                return f"Observation: No more results for '{keyword_raw}' in [{self.current_title}]."
-            return f"Observation: Could not find '{keyword_raw}' in [{self.current_title}]."
-
-        match = dict(self._lookup_matches[self._lookup_index])
-        self._lookup_index += 1
-        total_matches = len(self._lookup_matches)
-        current_doc_id = str(self.current_document.get("doc_id", self.current_document.get("id", "")))
-
-        added_keys = []
-        evicted_keys = []
-        if self.use_local_reranking:
-            key = self._upsert_lookup_snippet(match["sent_id"], match["text"], keyword_raw)
-            added_keys, evicted_keys, _ = self._refresh_snippet_memory()
-            if key not in self._active_snippet_keys:
-                # This should be extremely rare (only if a single lookup sentence
-                # cannot fit the character budget), but lookup itself still succeeds.
-                pass
-
-        hit = {
-            "doc_id": current_doc_id,
-            "title": self.current_title,
-            "rank": 1,
-            "sentences": [match],
-        }
+        latency_ms = dict(result["latency_ms"])
+        latency_ms["local_page_reranker"] = round(rerank_latency * 1000, 3)
         self.last_result = {
-            "action": "lookup",
-            "query": keyword_raw,
-            "status": "found",
-            "title": self.current_title,
-            "sentences": [match],
-            "hits": [hit],
-            "lookup_result_index": self._lookup_index,
-            "lookup_result_count": total_matches,
-            "current_page_rank": 1,
-            "current_page_doc_id": current_doc_id,
-            "new_evidence_snippets": [self._snippet_summary(key) for key in added_keys],
-            "evicted_evidence_snippets": [self._snippet_summary(key) for key in evicted_keys],
-            "evidence_snippet_count": self.evidence_snippet_count,
-            "max_evidence_snippets": self.max_evidence_snippets,
+            "action": "search",
+            "query": query,
+            "status": "loaded" if best else "not_found",
+            "retriever": result["mode"],
+            "candidate_k": result["candidate_k"],
+            "rerank_top_k": self.rerank_top_k,
+            "hits": shown_hits,
+            "shown_before": shown_before,
+            "current_page": self.current_page_title,
+            "current_page_is_exact_title": bool(best) and self._normalize(best[0]["title"]) == wanted,
+            "exact_title_injected": exact_title_injected,
+            "local_reranked_hits": ranked,
+            "local_page_pair_count": len(hits),
+            "page_pair_estimated_truncations": truncated,
+            "graph_expansion_info": links,
+            "latency_ms": latency_ms,
         }
 
-        prefix = f"Observation: (Result {self._lookup_index} / {total_matches}) "
-        label = f"[{self.current_title} | sent {match['sent_id']}] "
-        available = max(0, self.max_observation_chars - len(prefix) - len(label))
-        text = match["text"]
-        if len(text) > available:
-            text = text[: max(0, available - 1)].rstrip() + "…"
-            match["text"] = text
-            hit["sentences"] = [match]
-            self.last_result["sentences"] = [match]
-            self.last_result["hits"] = [hit]
-        return prefix + label + text
+        if not best:
+            return f"Observation: FullWiki retrieval found no document for '{query}'."
+        if self.pages_per_search == 0:
+            header = f"Single-pass FullWiki context with {len(new_pages)} page-reranked documents."
+        elif own_search:
+            header = "The best pages for the question itself:"
+        else:
+            before = f"already shown above: {'; '.join(shown_before)}" if shown_before else ""
+            if new_pages:
+                header = f"New pages for '{query}'{f' ({before})' if before else ''}:"
+            else:
+                header = f"No new pages for '{query}'{f'; {before}' if before else ''}."
+        return "\n".join([f"Observation: {header}", "\n\n".join(blocks)]).rstrip("\n")

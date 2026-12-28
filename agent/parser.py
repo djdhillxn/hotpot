@@ -145,7 +145,7 @@ def parse_react_output(llm_output):
         return thought, raw_action, action_type, action_arg
 
     fallback_action = re.search(
-        r"Action:\s*(search|lookup|finish)\s+(.+)", cleaned_no_support, re.IGNORECASE
+        r"Action:\s*(search|finish)\s+(.+)", cleaned_no_support, re.IGNORECASE
     )
     if fallback_action:
         action_type = fallback_action.group(1).lower()
@@ -173,7 +173,7 @@ def parse_react_output(llm_output):
         thought,
         "invalid",
         "invalid",
-        "Invalid action format. Follow Action: search[entity], lookup[keyword], or finish[answer].",
+        "Invalid action format. Follow Action: search[query] or finish[answer].",
     )
 
 

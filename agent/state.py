@@ -1,8 +1,7 @@
 def create_initial_state(question):
     return {
         "question": question,
-        "scratchpad": "",
-        "active_evidence_context": "",
+        "scratchpad": "",  # everything after the question: observations, thoughts and actions, append-only
         "steps": [],
         "current_action_type": None,
         "current_action_arg": None,

@@ -106,7 +106,6 @@ def test_baseline_yes_no_answer_to_an_open_question_goes_to_the_reader():
 
 def test_react_answer_failing_a_check_is_re_asked_but_keeps_the_agents_citations():
     llm = RecordingLLM([
-        "Thought: I need Scott Derrickson.\nAction: search[Scott Derrickson]",
         'Thought: Done.\nAction: finish[no]\nSupport: [["Scott Derrickson", 1]]',
         "Answer: Denver",
     ])
@@ -118,7 +117,7 @@ def test_react_answer_failing_a_check_is_re_asked_but_keeps_the_agents_citations
 
 def test_a_reader_answer_is_never_sent_back_to_the_reader():
     llm = RecordingLLM([
-        "Thought: I need Scott Derrickson.\nAction: search[Scott Derrickson]",
+        "Thought: I need another page.\nAction: search[Ed Wood]",
         "Answer: yes",  # the step budget ran out; the reader breaks the type rule anyway
     ])
     state = run_react_agent(OPEN_QUESTION, llm, LocalHotpotRetriever(CONTEXT), max_hops=1, checks=True)

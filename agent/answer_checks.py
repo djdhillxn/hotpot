@@ -78,9 +78,8 @@ def reader_evidence(state, toolset):
     pages = shown_pages(state, toolset)
     if pages:
         return render_pages(pages)
-    parts = [state.get("active_evidence_context") or ""]
-    parts += [step.get("observation") or "" for step in state.get("steps") or []]
-    return "\n".join(part for part in parts if part.strip()) or "(No pages were found.)"
+    observations = [step.get("observation") or "" for step in state.get("steps") or []]
+    return "\n".join(text for text in observations if text) or "(No pages were found.)"
 
 
 _ANSWER_LINE = re.compile(r"(?im)^[\s*#_>-]*(?:final\s+)?answer[\s*_]*:[\s*_]*(.+?)[\s*_]*$")

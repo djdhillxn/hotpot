@@ -22,22 +22,21 @@ HOTPOTQA PRECISION HYPERLINK GRAPH PIPELINE & ARCHITECTURE OVERVIEW
        * backend.get_outgoing_edges(title)
        * backend.get_target_outdegree(target_title)
 
-3. Precision Candidate Expansion (FullWikiRetriever in retrieval/fullwiki_retriever.py):
-   - When use_graph_expansion is enabled (controlled via --enable-graph-expansion or YAML):
-       a. Focuses expansion strictly on self.current_title and top N active-memory pages
-          (graph_focus_doc_count, default: 2), avoiding noisy multi-page fan-out.
+3. Precision Candidate Expansion (FullWikiSession in retrieval/fullwiki_retriever.py):
+   - When use_graph_expansion is true, for each search of the agent's own:
+       a. Focuses expansion strictly on the latest search's best page and the first N pages
+          shown (graph_focus_doc_count, default: 2), avoiding noisy multi-page fan-out.
        b. Scores candidate target edges using multi-signal scoring:
-            Score = (w_src * SourceSentScore) + (w_anchor * AnchorOverlap)
-                  + (w_title * TitleOverlap) - (w_out * log(1 + TargetOutDegree))
+            Score = (w_anchor * AnchorOverlap) + (w_title * TitleOverlap)
+                  - (w_out * log(1 + TargetOutDegree))
        c. The -log(1 + TargetOutDegree) IDF prior automatically downweights generic hubs
           (e.g., "United States", "Film", "1985") without brittle hard-coded stop lists.
-       d. Selects top candidate targets up to graph_candidate_quota (default: 10) and merges
-          them into hits before Cross-Encoder reranking.
+       d. Selects top candidate targets up to graph_candidate_quota (default: 10); they take
+          the place of the last search candidates before Cross-Encoder reranking.
        e. Logs detailed edge expansion metrics to last_result["graph_expansion_info"].
 
 4. Downstream Evaluation Integration (eval/run_eval.py & config/fullwiki.yaml):
-   - Parameterized via YAML config and CLI flags:
-       * --enable-graph-expansion / --disable-graph-expansion
+   - Parameterized via YAML config, or --set use_graph_expansion=true for one run.
    - Thread-safe across 64 concurrent ThreadPoolExecutor evaluation workers.
 ===================================================================================
 """

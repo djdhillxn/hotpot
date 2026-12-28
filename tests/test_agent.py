@@ -101,17 +101,19 @@ def test_local_retriever_preserves_hotpot_sentence_ids():
     ]
     retriever = LocalHotpotRetriever(context_paragraphs=context)
 
-    obs_search = retriever.search("Scott Derrickson")
-    assert "Loaded [Scott Derrickson]" in obs_search
-    assert "[Scott Derrickson | sent 0]" in obs_search
-    assert "[Scott Derrickson | sent 1] He was born in Denver, Colorado." in obs_search
-    assert retriever.last_result["sentences"][1]["sent_id"] == 1
-
-    obs_lookup = retriever.lookup("Denver")
-    assert "[Scott Derrickson | sent 1] He was born in Denver, Colorado." in obs_lookup
-    assert retriever.last_result["sentences"] == [
-        {"sent_id": 1, "text": "He was born in Denver, Colorado."}
-    ]
+    assert retriever.search("Scott Derrickson") == (
+        "Observation: Loaded [Scott Derrickson].\n"
+        "[Scott Derrickson | sent 0] Scott Derrickson is a director.\n"
+        "[Scott Derrickson | sent 1] He was born in Denver, Colorado."
+    )
+    assert retriever.last_result["hits"] == [{
+        "title": "Scott Derrickson",
+        "sentences": [
+            {"sent_id": 0, "text": "Scott Derrickson is a director."},
+            {"sent_id": 1, "text": "He was born in Denver, Colorado."},
+        ],
+    }]
+    assert "Could not find page" in retriever.search("Ed Wood") and retriever.last_result["hits"] == []
 
 
 def test_hotpot_answer_f1_categorical_behavior():
@@ -189,13 +191,13 @@ def test_single_pass_rag_baseline_returns_answer_and_support():
     assert state["step_count"] == 1
     assert len(state["steps"]) == 1
     assert "raw_model_output" in state["steps"][0]
-    assert state["steps"][0]["retrieval"]["title"] == "Scott Derrickson"
+    assert state["steps"][0]["retrieval"]["hits"][0]["title"] == "Scott Derrickson"
+    assert state["visited_pages"] == ["Scott Derrickson"]
 
 
 def test_react_agent_end_to_end_with_supporting_facts():
     fake_responses = [
-        "Thought: I need to search for Scott Derrickson.\nAction: search[Scott Derrickson]",
-        "Thought: Scott Derrickson was born in Denver, Colorado. Now I search for Ed Wood.\nAction: search[Ed Wood]",
+        "Thought: Scott Derrickson was born in Denver, Colorado. No page says where Ed Wood was born.\nAction: search[Ed Wood]",
         'Thought: They were born in different states.\nAction: finish[no]\nSupport: [["Scott Derrickson", 0], ["Ed Wood", 0]]',
     ]
     fake_llm = FakeListChatModel(responses=fake_responses)
@@ -211,14 +213,19 @@ def test_react_agent_end_to_end_with_supporting_facts():
 
     assert final_state["final_answer"] == "no"
     assert final_state["predicted_supporting_facts"] == [["Scott Derrickson", 0], ["Ed Wood", 0]]
-    assert len(final_state["steps"]) == 3
     assert final_state["visited_pages"] == ["Scott Derrickson", "Ed Wood"]
-    assert final_state["steps"][0]["retrieval"]["title"] == "Scott Derrickson"
+    # Step 0 is the question's own search, which no model call asked for.
+    assert [(step["step"], step["action"]) for step in final_state["steps"]] == [
+        (0, f"search[{question}]"), (1, "search[Ed Wood]"), (2, "finish[no]"),
+    ]
+    assert "llm_latency_seconds" not in final_state["steps"][0]
+    assert final_state["steps"][0]["retrieval"]["hits"][0]["title"] == "Scott Derrickson"
+    assert final_state["step_count"] == 1
 
 
 def test_react_agent_hands_the_question_to_the_reader_when_the_step_budget_runs_out():
     fake_responses = [
-        "Thought: I need to search for Scott Derrickson.\nAction: search[Scott Derrickson]",
+        "Thought: I need to search for Derrickson's films.\nAction: search[Sinister]",
         "Derrickson is described as an American filmmaker.\nAnswer: American",
     ]
     fake_llm = FakeListChatModel(responses=fake_responses)
@@ -242,7 +249,7 @@ def test_react_agent_hands_the_question_to_the_reader_when_the_step_budget_runs_
     assert final_state["steps"][-1]["action_type"] == "finish"
     assert final_state["steps"][-1]["action"] == "finish[American]"
     assert "llm_latency_seconds" in final_state["steps"][-1]  # counted as an LLM call
-    assert len(final_state["steps"]) == 2
+    assert [step["step"] for step in final_state["steps"]] == [0, 1, 2]
 
 
 def test_official_prediction_artifacts_have_hotpot_schema(tmp_path):
@@ -273,103 +280,50 @@ def test_official_prediction_artifacts_have_hotpot_schema(tmp_path):
     assert gold[0]["supporting_facts"] == [["A", 0], ["B", 1]]
 
 
-def test_react_allows_repeated_lookup_to_advance_current_page_matches():
-    class SequentialLookupTool:
-        def __init__(self):
-            self.lookup_calls = 0
-            self.current_page_title = None
-            self.last_result = None
-
-        def reset(self):
-            self.lookup_calls = 0
-            self.current_page_title = None
-            self.last_result = None
-
-        def search(self, query):
-            self.current_page_title = "Example"
-            self.last_result = {
-                "action": "search",
-                "title": "Example",
-                "hits": [{
-                    "title": "Example",
-                    "sentences": [{"sent_id": 0, "text": "Example page."}],
-                }],
-            }
-            return "Observation: [Example | sent 0] Example page."
-
-        def lookup(self, keyword):
-            self.lookup_calls += 1
-            sent_id = self.lookup_calls
-            text = f"Target match {self.lookup_calls}."
-            self.last_result = {
-                "action": "lookup",
-                "title": "Example",
-                "hits": [{
-                    "title": "Example",
-                    "sentences": [{"sent_id": sent_id, "text": text}],
-                }],
-            }
-            return f"Observation: [Example | sent {sent_id}] {text}"
-
-    fake_llm = FakeListChatModel(responses=[
-        "Thought: Open the page.\nAction: search[Example]",
-        "Thought: Find the target.\nAction: lookup[target]",
-        "Thought: Get the next target match.\nAction: lookup[target]",
-        'Thought: Done.\nAction: finish[answer]\nSupport: [["Example", 2]]',
-    ])
-    toolset = SequentialLookupTool()
-
-    state = run_react_agent(
-        question="What is the answer?",
-        llm=fake_llm,
-        toolset=toolset,
-        max_hops=4,
-    )
-
-    assert toolset.lookup_calls == 2
-    assert state["final_answer"] == "answer"
-    assert state["predicted_supporting_facts"] == [["Example", 2]]
-
-
-def test_blocked_repeat_search_does_not_relog_previous_retrieval():
+def test_repeated_searches_and_unknown_actions_are_answered_without_a_search():
     class CountingSearchTool:
-        def __init__(self):
-            self.search_calls = 0
+        def reset(self):
+            self.queries = []
             self.current_page_title = None
             self.last_result = None
 
-        def reset(self):
-            self.__init__()
-
         def search(self, query):
-            self.search_calls += 1
-            self.current_page_title = "Example"
+            self.queries.append(query)
+            self.current_page_title = f"Page {len(self.queries)}"
             self.last_result = {
                 "action": "search",
                 "query": query,
-                "title": "Example",
-                "hits": [{"title": "Example", "sentences": [{"sent_id": 0, "text": "Example page."}]}],
+                "hits": [{"title": self.current_page_title, "sentences": [{"sent_id": 0, "text": "A fact."}]}],
             }
-            return "Observation: [Example | sent 0] Example page."
+            return f"Observation: [{self.current_page_title} | sent 0] A fact."
 
-        def lookup(self, keyword):
-            raise AssertionError("lookup is not used in this test")
-
+    question = "What is the answer?"
     fake_llm = FakeListChatModel(responses=[
         "Thought: Open the page.\nAction: search[Example]",
-        "Thought: Search again.\nAction: search[Example]",
+        f"Thought: Search the question.\nAction: search[{question}]",
+        "Thought: Search again.\nAction: search['example']",
+        "Thought: Look for a word.\nAction: lookup[target]",
         "Thought: Now an unparseable action.\nAction: dance",
-        'Thought: Done.\nAction: finish[answer]\nSupport: [["Example", 0]]',
+        'Thought: Done.\nAction: finish[answer]\nSupport: [["page 2", 0], ["Page 9", 0]]',
     ])
     toolset = CountingSearchTool()
-
-    state = run_react_agent(question="What is the answer?", llm=fake_llm, toolset=toolset, max_hops=4)
+    state = run_react_agent(question=question, llm=fake_llm, toolset=toolset, max_hops=6)
 
     steps = state["steps"]
-    assert toolset.search_calls == 1
-    assert steps[0]["retrieval"]["query"] == "Example"
-    assert "previously executed" in steps[1]["observation"]
-    assert "retrieval" not in steps[1]
-    assert steps[2]["action_type"] == "invalid"
-    assert "retrieval" not in steps[2]
-    assert all("llm_usage" in step for step in steps)
+    assert toolset.queries == [question, "Example"]
+    assert [step["action_type"] for step in steps] == [
+        "search", "search", "search", "search", "lookup", "invalid", "finish",
+    ]
+    for step in steps[2:4]:  # the question itself, then any earlier search in another spelling
+        assert "You already searched for" in step["observation"]
+    for step in steps[4:6]:
+        assert step["observation"] == (
+            "Observation: Invalid action. Use Action: search[query] or Action: finish[answer]."
+        )
+    # Steps that ran no search log no retrieval, but the model still reads every reply.
+    assert [("retrieval" in step) for step in steps] == [True, True, False, False, False, False, False]
+    assert state["scratchpad"].count("Observation: ") == 6
+    assert all("llm_usage" in step for step in steps[1:])
+    assert state["step_count"] == 5 and state["final_answer"] == "answer"
+    assert state["predicted_supporting_facts"] == [["Page 2", 0]]  # the title as shown
+    assert state["invalid_supporting_facts"] == [["Page 9", 0]]

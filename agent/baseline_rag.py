@@ -1,7 +1,7 @@
 import time
 
 from agent.answer_checks import check_answer
-from agent.citation import add_citation_step
+from agent.citation import add_citation_step, split_citations
 from agent.parser import parse_baseline_output, parse_llm_usage
 from agent.prompt import ANSWER_RULES
 from agent.state import create_initial_state
@@ -33,11 +33,11 @@ Question: {question}
 """
 
 
-def run_single_pass_rag(question, llm, toolset=None, cite=False, checks=False):
+def run_single_pass_rag(question, llm, toolset=None, cite=False, checks=False, vote=None):
     """Execute the one-retrieval, one-generation RAG baseline.
 
-    As for ReAct, checks=True runs the answer checks and cite=True then runs the
-    citation step.
+    As for ReAct, vote is the voting reader; without it, checks=True runs the answer checks
+    and cite=True then runs the citation step.
     """
     if toolset is None:
         toolset = WikipediaToolSet()
@@ -47,9 +47,12 @@ def run_single_pass_rag(question, llm, toolset=None, cite=False, checks=False):
     retrieval_started = time.perf_counter()
     obs = toolset.search(question)
     retrieval_latency = time.perf_counter() - retrieval_started
-    visited_pages = list(toolset.visited_pages) if hasattr(toolset, "visited_pages") and toolset.visited_pages else []
-    if not visited_pages and getattr(toolset, "current_page_title", None):
-        visited_pages = [toolset.current_page_title]
+    retrieval = getattr(toolset, "last_result", None)
+    hits = retrieval["hits"] if retrieval else []
+    visited_pages = [hit["title"] for hit in hits]
+    observed_supporting_facts = [
+        [hit["title"], sentence["sent_id"]] for hit in hits for sentence in hit["sentences"]
+    ]
 
     prompt = SINGLE_PASS_RAG_PROMPT.format(context=obs, question=question)
     generation_started = time.perf_counter()
@@ -57,27 +60,9 @@ def run_single_pass_rag(question, llm, toolset=None, cite=False, checks=False):
     generation_latency = time.perf_counter() - generation_started
     response_text = response.content if hasattr(response, "content") else str(response)
     answer, parsed_supporting_facts = parse_baseline_output(response_text)
-
-    retrieval = getattr(toolset, "last_result", None)
-    observed_supporting_facts = []
-    if isinstance(retrieval, dict):
-        hits = retrieval.get("hits") or []
-        if hits:
-            for hit in hits:
-                title = hit.get("title")
-                for sentence in hit.get("sentences", []):
-                    if title and isinstance(sentence, dict) and "sent_id" in sentence:
-                        fact = [title, int(sentence["sent_id"])]
-                        if fact not in observed_supporting_facts:
-                            observed_supporting_facts.append(fact)
-        elif retrieval.get("title"):
-            for sentence in retrieval.get("sentences", []):
-                if isinstance(sentence, dict) and "sent_id" in sentence:
-                    observed_supporting_facts.append([retrieval["title"], int(sentence["sent_id"])])
-
-    observed_set = {tuple(fact) for fact in observed_supporting_facts}
-    supporting_facts = [fact for fact in parsed_supporting_facts if tuple(fact) in observed_set]
-    invalid_supporting_facts = [fact for fact in parsed_supporting_facts if tuple(fact) not in observed_set]
+    supporting_facts, invalid_supporting_facts = split_citations(
+        parsed_supporting_facts, observed_supporting_facts
+    )
 
     state = create_initial_state(question)
     state["final_answer"] = answer
@@ -108,6 +93,8 @@ def run_single_pass_rag(question, llm, toolset=None, cite=False, checks=False):
         for page in visited_pages
     ] or [{"source": "Question", "target": "Context", "label": "Single-pass retrieval"}]
 
+    if vote is not None and vote(state, toolset):
+        return state
     if checks:
         state = check_answer(state, llm, toolset)
     if cite:

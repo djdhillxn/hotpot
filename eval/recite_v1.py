@@ -2,9 +2,9 @@
 
 The v1 runs (August 2026) predate agent/citation.py. Their trajectories logged the full
 intro of every page each search retrieved, so re-citing needs only the inference server,
-not the FullWiki indexes. Each answered question gets the one citation call the systems
-now make, and the official evaluator scores the v1 predictions and the re-cited ones on
-the same questions.
+not the FullWiki indexes. Each answered question gets the citation step's model call
+(a new run would skip it where the system itself cited two pages), and the official
+evaluator scores the v1 predictions and the re-cited ones on the same questions.
 
     python eval/recite_v1.py --run eval_results/react --output-dir eval_results/react_recited
 

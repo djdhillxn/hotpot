@@ -21,6 +21,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from functools import partial
 
 import yaml
 from tqdm import tqdm
@@ -31,7 +32,6 @@ import config
 from eval.artifacts import (
     compact_step,
     context_diagnostics,
-    fact_pairs,
     observed_evidence_diagnostics,
     usage_from_steps,
     write_official_files,
@@ -52,12 +52,14 @@ SYSTEMS = ("react", "baseline")
 RUNNER_NAMES = {"react": "react", "baseline": "single_pass_rag"}  # checked by compare_results.py
 RUN_LABELS = {"react": "ReAct Agent", "baseline": "Reranked Single-Pass RAG Baseline"}
 RECORDS_FILE = "trajectories.jsonl"
-TRACE_FIELDS = ("steps", "evidence_graph", "active_memory_snippets", "citation", "answer_check")  # kept out of results.json
+TRACE_FIELDS = ("steps", "evidence_graph", "citation", "answer_check", "vote")  # kept out of results.json
 RESUMABLE_CHANGES = {"concurrency", "api_base", "index_dir"}  # may differ between sessions of one run
-AGENT_CITATION_METRICS = ("sp_em", "sp_f1", "joint_em", "joint_f1")
+ANSWER_METRICS = ("exact_match", "f1")
+CITATION_METRICS = ("sp_em", "sp_f1", "joint_em", "joint_f1")
 
 DEFAULTS = {
     "model_name": config.LLM_MODEL_NAME,
+    "repetition_penalty": config.REPETITION_PENALTY,
     "api_base": config.OPENAI_API_BASE,
     "dataset_source": "sample",
     "evaluation_split": "validation",
@@ -70,24 +72,23 @@ DEFAULTS = {
     "dense_query_device": config.DENSE_QUERY_DEVICE,
     "dense_search": "ivfpq",  # or "exact": brute force over stored embeddings (dense_embeddings.npy)
     "dense_nprobe": None,  # None: use the nprobe stored in the index manifest (ivfpq only)
-    "local_reranker_model": config.REACT_LOCAL_RERANKER_MODEL,
-    "local_reranker_device": config.REACT_LOCAL_RERANKER_DEVICE,
-    "local_reranker_max_length": config.REACT_LOCAL_RERANKER_MAX_LENGTH,
-    "local_reranker_batch_size": config.REACT_LOCAL_RERANKER_BATCH_SIZE,
-    "baseline_rerank_top_k": config.BASELINE_RERANK_TOP_K,
-    "baseline_top_k": config.BASELINE_SEARCH_TOP_K,
-    "citation_step": True,  # a separate model call picks the supporting facts (agent/citation.py)
+    "local_reranker_model": config.LOCAL_RERANKER_MODEL,
+    "local_reranker_device": config.LOCAL_RERANKER_DEVICE,
+    "local_reranker_max_length": config.LOCAL_RERANKER_MAX_LENGTH,
+    "local_reranker_batch_size": config.LOCAL_RERANKER_BATCH_SIZE,
+    "rerank_top_k": config.RERANK_TOP_K,  # first-stage pages the reranker scores per search
+    "question_top_k": config.QUESTION_TOP_K,  # pages shown for the question itself, to both systems
     "answer_checks": True,  # answer-type checks with a fallback reader (agent/answer_checks.py)
+    "citation_step": True,  # picks the supporting facts unless a system cited two pages (agent/citation.py)
+    "voting": False,  # sampled answers vote instead of the two settings above (agent/vote.py)
+    "vote_samples": config.VOTE_SAMPLES,
+    "vote_final_samples": config.VOTE_FINAL_SAMPLES,
+    "vote_shuffle": True,
     "max_tool_steps": config.MAX_AGENT_HOPS,
-    "react_top_k": config.REACT_SEARCH_TOP_K,
-    "local_rerank_page_count": config.REACT_LOCAL_RERANK_PAGE_COUNT,
-    "max_evidence_snippets": config.REACT_MAX_EVIDENCE_SNIPPETS,
-    "max_evidence_chars": config.REACT_MAX_EVIDENCE_CHARS,
-    "max_observation_chars": config.REACT_MAX_OBSERVATION_CHARS,
+    "pages_per_search": config.PAGES_PER_SEARCH,  # new pages shown for each of ReAct's own searches
     "use_graph_expansion": config.USE_GRAPH_EXPANSION,
     "graph_focus_doc_count": config.GRAPH_FOCUS_DOC_COUNT,
     "graph_candidate_quota": config.GRAPH_CANDIDATE_QUOTA,
-    "graph_weight_source_sent_score": config.GRAPH_WEIGHT_SOURCE_SENT_SCORE,
     "graph_weight_anchor_overlap": config.GRAPH_WEIGHT_ANCHOR_OVERLAP,
     "graph_weight_title_overlap": config.GRAPH_WEIGHT_TITLE_OVERLAP,
     "graph_weight_outdegree_penalty": config.GRAPH_WEIGHT_OUTDEGREE_PENALTY,
@@ -98,7 +99,7 @@ CHOICES = {
     "retriever": {"bm25", "dense", "hybrid"},
     "dense_search": {"ivfpq", "exact"},
     "dataset_source": {"sample", "huggingface", "official_json"},
-    "evaluation_split": {"validation", "test"},
+    "evaluation_split": {"train", "validation", "test"},
 }
 
 
@@ -130,43 +131,40 @@ def resolve_settings(config_path=None, overrides=None):
     return settings
 
 
-def validate_settings(system, settings):
+def validate_settings(settings):
     for key, allowed in CHOICES.items():
         if settings[key] not in allowed:
             raise ValueError(f"{key} must be one of {sorted(allowed)}, got {settings[key]!r}")
-    if settings["concurrency"] < 1:
-        raise ValueError("concurrency must be >= 1")
-    if system == "react":
-        if settings["react_top_k"] < 1:
-            raise ValueError("react_top_k must be >= 1")
-        if not 1 <= settings["local_rerank_page_count"] <= settings["react_top_k"]:
-            raise ValueError("local_rerank_page_count must be between 1 and react_top_k")
-        for key in ("max_evidence_snippets", "max_evidence_chars", "max_observation_chars"):
-            if settings[key] < 1:
-                raise ValueError(f"{key} must be >= 1")
-    else:
-        if settings["baseline_top_k"] < 1:
-            raise ValueError("baseline_top_k must be >= 1")
-        if settings["baseline_rerank_top_k"] < settings["baseline_top_k"]:
-            raise ValueError("baseline_rerank_top_k must be >= baseline_top_k")
+    for key in ("concurrency", "question_top_k", "pages_per_search", "vote_samples", "vote_final_samples"):
+        if settings[key] < 1:
+            raise ValueError(f"{key} must be >= 1")
+    if settings["rerank_top_k"] < max(settings["question_top_k"], settings["pages_per_search"]):
+        raise ValueError("rerank_top_k must be >= question_top_k and pages_per_search")
 
 
 # ---------------------------------------------------------------- components
 
-def get_llm(settings):
+def get_llm(settings, temperature=0.0, top_p=1.0):
+    """The reader. vLLM fills in any sampling parameter a request leaves out from the model's
+    generation_config.json, so every request states all of them (top_k 0 means no limit)."""
     import httpx
     from langchain_openai import ChatOpenAI
 
     return ChatOpenAI(
         model_name=settings["model_name"],
-        temperature=0.0,
+        temperature=temperature,
         base_url=settings["api_base"],
         api_key=config.OPENAI_API_KEY or "EMPTY",
         http_client=httpx.Client(
             limits=httpx.Limits(max_connections=250, max_keepalive_connections=150),
             timeout=180.0,
         ),
-        extra_body={"temperature": 0.0, "top_p": 1.0},
+        extra_body={
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": 0,
+            "repetition_penalty": settings["repetition_penalty"],
+        },
     )
 
 
@@ -193,21 +191,26 @@ def build_backend(settings):
     )
 
 
-def load_runner(system):
-    """Return run(question, llm, toolset, settings) -> final agent state."""
+def load_runner(system, settings):
+    """Return run(question, llm, toolset) -> final agent state."""
+    options = {"checks": settings["answer_checks"], "cite": settings["citation_step"]}
+    if settings["voting"]:
+        from agent.vote import TEMPERATURE, TOP_P, vote_on_answer
+
+        options["vote"] = partial(
+            vote_on_answer,
+            llm=get_llm(settings, temperature=TEMPERATURE, top_p=TOP_P),
+            samples=settings["vote_samples"],
+            final_samples=settings["vote_final_samples"],
+            shuffle=settings["vote_shuffle"],
+        )
     if system == "baseline":
         from agent.baseline_rag import run_single_pass_rag
 
-        return lambda question, llm, toolset, settings: run_single_pass_rag(
-            question=question, llm=llm, toolset=toolset, cite=settings["citation_step"],
-            checks=settings["answer_checks"],
-        )
+        return partial(run_single_pass_rag, **options)
     from agent.engine import run_react_agent
 
-    return lambda question, llm, toolset, settings: run_react_agent(
-        question=question, llm=llm, toolset=toolset, max_hops=settings["max_tool_steps"],
-        cite=settings["citation_step"], checks=settings["answer_checks"],
-    )
+    return partial(run_react_agent, max_hops=settings["max_tool_steps"], **options)
 
 
 def make_toolset(system, settings, backend, sample):
@@ -220,26 +223,19 @@ def make_toolset(system, settings, backend, sample):
         from tools.wikipedia import WikipediaToolSet
 
         return WikipediaToolSet()
-    if system == "baseline":
-        return backend.create_baseline_session(
-            rerank_top_k=settings["baseline_rerank_top_k"],
-            output_top_k=settings["baseline_top_k"],
-        )
+    shared = {"rerank_top_k": settings["rerank_top_k"], "question_top_k": settings["question_top_k"]}
+    if system == "baseline":  # only ever searches for the question itself
+        return backend.create_session(sample["question"], pages_per_search=0, **shared)
     return backend.create_session(
-        search_top_k=settings["react_top_k"],
-        local_rerank_page_count=settings["local_rerank_page_count"],
-        max_evidence_snippets=settings["max_evidence_snippets"],
-        max_evidence_chars=settings["max_evidence_chars"],
-        max_observation_chars=settings["max_observation_chars"],
-        duplicate_search_guard=True,
-        question=sample["question"],
+        sample["question"],
+        pages_per_search=settings["pages_per_search"],
         use_graph_expansion=settings["use_graph_expansion"],
         graph_focus_doc_count=settings["graph_focus_doc_count"],
         graph_candidate_quota=settings["graph_candidate_quota"],
-        graph_weight_source_sent_score=settings["graph_weight_source_sent_score"],
         graph_weight_anchor_overlap=settings["graph_weight_anchor_overlap"],
         graph_weight_title_overlap=settings["graph_weight_title_overlap"],
         graph_weight_outdegree_penalty=settings["graph_weight_outdegree_penalty"],
+        **shared,
     )
 
 
@@ -249,13 +245,13 @@ def question_id(sample, idx):
     return str(sample.get("id", f"sample_{idx}"))
 
 
-def build_record(sample, idx, state, latency, labeled, toolset=None, error=None):
+def build_record(sample, idx, state, latency, labeled, error=None):
     """One saved line of trajectories.jsonl; results.json is these minus TRACE_FIELDS."""
     state = state or {}
     steps = state.get("steps") or []
-    citation = state.get("citation")
-    check = state.get("answer_check")
+    citation, check, vote = state.get("citation"), state.get("answer_check"), state.get("vote")
     extra_calls = [call for call in (citation, check) if call and "llm_latency_seconds" in call]
+    extra_calls += vote["samples"] if vote else []
     record = {
         "id": question_id(sample, idx),
         "idx": idx,
@@ -275,9 +271,10 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
         "timestamp": datetime.now().isoformat(),
     }
     record["invalid_supporting_fact_count"] = len(record["invalid_supporting_facts"])
-    if citation:  # the system's own citations, before the citation step replaced them
+    # The system's own output, before the citation step, the answer checks or the vote
+    if citation or vote:
         record["agent_supporting_facts"] = state.get("agent_supporting_facts") or []
-    if check:  # the system's own answer, before the answer checks
+    if check or vote:
         record["agent_answer"] = state.get("agent_answer") or "No Answer"
 
     if labeled:
@@ -296,39 +293,39 @@ def build_record(sample, idx, state, latency, labeled, toolset=None, error=None)
         ))
         record["gold_answer"] = sample.get("answer", "")
         record["gold_supporting_facts"] = gold_facts
-        if citation:  # same answer scored with the system's own citations: a free ablation
-            own = evaluate_prediction(record["pred_answer"], record["gold_answer"],
-                                      record["agent_supporting_facts"], gold_facts)
-            record.update({f"agent_{key}": own[key] for key in AGENT_CITATION_METRICS})
-        if check:  # the system's own answer scored too: the answer checks' free ablation
+        # The same output scored too, as a free ablation: the system's own citations with the
+        # final answer (with its own answer when a vote replaced both), and its own answer.
+        if citation or vote:
+            answer = record["agent_answer"] if vote else record["pred_answer"]
+            own = evaluate_prediction(
+                answer, record["gold_answer"], record["agent_supporting_facts"], gold_facts
+            )
+            record.update({f"agent_{key}": own[key] for key in CITATION_METRICS})
+        if check or vote:
             own = evaluate_prediction(record["agent_answer"], record["gold_answer"])
-            record.update({"agent_exact_match": own["exact_match"], "agent_f1": own["f1"]})
+            record.update({f"agent_{key}": own[key] for key in ANSWER_METRICS})
         record.update(observed_evidence_diagnostics(
             gold_facts, gold_titles, record["observed_supporting_facts"], record["visited_pages"]
         ))
         record.update(context_diagnostics(sample))
 
-    if toolset is not None and hasattr(toolset, "active_memory_snapshot"):
-        record["active_memory_snippets"] = fact_pairs(toolset.active_memory_snapshot())
     record["evidence_graph"] = state.get("evidence_graph") or []
-    if citation:
-        record["citation"] = citation
-    if check:
-        record["answer_check"] = check
+    record.update({
+        key: value for key, value in (("citation", citation), ("answer_check", check), ("vote", vote)) if value
+    })
     record["steps"] = [compact_step(step) for step in steps]
     return record
 
 
 def run_question(sample, idx, system, settings, runner, llm, backend, labeled, logger):
     started = time.perf_counter()
-    toolset = state = error = None
+    state = error = None
     try:
-        toolset = make_toolset(system, settings, backend, sample)
-        state = runner(sample["question"], llm, toolset, settings)
+        state = runner(sample["question"], llm, make_toolset(system, settings, backend, sample))
     except Exception as exc:
         logger.exception(f"Question {idx} failed: {exc}")
         error = exc
-    record = build_record(sample, idx, state, time.perf_counter() - started, labeled, toolset, error)
+    record = build_record(sample, idx, state, time.perf_counter() - started, labeled, error)
 
     scores = ""
     if labeled:
@@ -428,43 +425,6 @@ def summarize_usage(records, session_questions, session_seconds):
     }
 
 
-def protocol_fields(system, settings):
-    """Protocol description that compare_results.py validates before pairing two runs."""
-    fullwiki = settings["retrieval_mode"] == "fullwiki"
-    if system == "baseline":
-        return {
-            "retrieval_calls_per_question": 1,
-            # answer (+ citation); the answer checks add a reader call only where an answer fails them
-            "generation_calls_per_question": 2 if settings["citation_step"] else 1,
-            "documents_per_search": settings["baseline_top_k"] if fullwiki else 1,
-            "documents_hydrated_for_page_reranking": settings["baseline_rerank_top_k"] if fullwiki else 1,
-            "documents_in_reader_context": settings["baseline_top_k"] if fullwiki else 1,
-            "retrieval_top_k": settings["baseline_rerank_top_k"] if fullwiki else 1,
-            "page_reranker_enabled": fullwiki,
-            "page_reranker_model": settings["local_reranker_model"] if fullwiki else None,
-            "sentence_reranker_enabled": False,
-            "exact_title_promotion": False,
-            "citation_step": settings["citation_step"],
-            "answer_checks": settings["answer_checks"],
-        }
-    return {
-        "max_hops": settings["max_tool_steps"],
-        "documents_per_search": settings["react_top_k"] if fullwiki else 1,
-        "retrieval_top_k": settings["react_top_k"] if fullwiki else 1,
-        "local_rerank_page_count": settings["local_rerank_page_count"] if fullwiki else None,
-        "max_working_evidence_snippets": settings["max_evidence_snippets"] if fullwiki else None,
-        "max_working_evidence_characters": settings["max_evidence_chars"] if fullwiki else None,
-        "working_evidence_policy": (
-            "lookup_protected_then_within_search_sentence_rank" if fullwiki else None
-        ),
-        "max_observation_characters": settings["max_observation_chars"] if fullwiki else None,
-        "duplicate_search_guard": fullwiki,
-        "exact_title_current_page_override": True,
-        "citation_step": settings["citation_step"],
-        "answer_checks": settings["answer_checks"],
-    }
-
-
 def format_summary(system, settings, records, usage, official):
     def pct(key):
         return sum(float(record[key]) for record in records) / len(records) * 100 if records else 0.0
@@ -477,22 +437,24 @@ def format_summary(system, settings, records, usage, official):
             f"  Supporting facts EM {official['sp_em'] * 100:.2f} | F1 {official['sp_f1'] * 100:.2f}",
             f"  Joint EM {official['joint_em'] * 100:.2f} | F1 {official['joint_f1'] * 100:.2f}",
         ]
-        if any("agent_sp_em" in r for r in records):
-            def own(key):  # where the step was skipped, the system's own citations stood anyway
-                return sum(float(r.get(f"agent_{key}", r[key])) for r in records) / len(records) * 100
-            lines.append(
-                f"  Same answers with the system's own citations (no citation step):"
-                f" SP EM {own('sp_em'):.2f} | SP F1 {own('sp_f1'):.2f}"
-                f" | Joint EM {own('joint_em'):.2f} | Joint F1 {own('joint_f1'):.2f}"
-            )
-        if any("agent_exact_match" in r for r in records):
-            def unchecked(key):  # a run without a check record (a failed run) counts as it is
-                return sum(float(r.get(f"agent_{key}", r[key])) for r in records) / len(records) * 100
-            changed = sum(r.get("agent_answer", r["pred_answer"]) != r["pred_answer"] for r in records)
-            lines.append(
-                f"  Same runs without the answer checks: Answer EM {unchecked('exact_match'):.2f}"
-                f" | F1 {unchecked('f1'):.2f} ({changed} answers changed)"
-            )
+
+        def own(key):  # a question that skipped a step kept the system's own output
+            return sum(float(r.get(f"agent_{key}", r[key])) for r in records) / len(records) * 100
+
+        own_answers = f"Answer EM {own('exact_match'):.2f} | F1 {own('f1'):.2f}"
+        own_citations = (
+            f"SP EM {own('sp_em'):.2f} | SP F1 {own('sp_f1'):.2f}"
+            f" | Joint EM {own('joint_em'):.2f} | Joint F1 {own('joint_f1'):.2f}"
+        )
+        changed = sum(r.get("agent_answer", r["pred_answer"]) != r["pred_answer"] for r in records)
+        if settings["voting"]:
+            lines.append(f"  The system's own answers and citations, before the vote: {own_answers}"
+                         f" | {own_citations} ({changed} answers changed)")
+        else:
+            if settings["citation_step"]:
+                lines.append(f"  Same answers with the system's own citations (no citation step): {own_citations}")
+            if settings["answer_checks"]:
+                lines.append(f"  Same runs without the answer checks: {own_answers} ({changed} answers changed)")
         lines += [
             "Diagnostics (not leaderboard metrics):",
             f"  Supporting-document F1 {pct('doc_f1'):.1f}%"
@@ -504,10 +466,10 @@ def format_summary(system, settings, records, usage, official):
             f" | has all gold SP {pct('hotpot_supplied_context_has_all_gold_supporting_facts'):.1f}%",
         ]
         budget = [r for r in records if system == "react" and r["step_count"] >= settings["max_tool_steps"]]
-        if budget:  # these runs end without an answer, and the fallback reader answers them
+        if budget:  # these runs end without an answer of their own
             lines.append(
                 f"  Step budget used up: {len(budget)} runs ({len(budget) / len(records) * 100:.1f}%),"
-                f" answered by the fallback reader with Answer EM"
+                f" answered by {'the vote' if settings['voting'] else 'the fallback reader'} with Answer EM"
                 f" {sum(float(r['exact_match']) for r in budget) / len(budget) * 100:.2f}"
             )
 
@@ -520,7 +482,7 @@ def format_summary(system, settings, records, usage, official):
         f"Cost per question: {show(usage['llm_calls_per_question'])} LLM calls"
         f" | {show(usage['prompt_tokens_per_question'], 0)} prompt + "
         f"{show(usage['completion_tokens_per_question'], 0)} completion tokens"
-        f" | {show(usage['tool_calls_per_question'])} tool calls"
+        f" | {show(usage['tool_calls_per_question'])} searches"
         f" | {show(usage['reranker_pairs_per_question'], 1)} reranker pairs",
         f"Throughput: {show(usage['questions_per_second'], 3)} questions/s at concurrency"
         f" {settings['concurrency']} ({usage['session_questions']} questions in"
@@ -533,7 +495,7 @@ def format_summary(system, settings, records, usage, official):
 # ---------------------------------------------------------------- run
 
 def run(system, settings, output_dir, num_samples=None, resume=False, overwrite=False):
-    validate_settings(system, settings)
+    validate_settings(settings)
     os.makedirs(output_dir, exist_ok=True)
     saved = open_records(output_dir, system, settings, resume, overwrite)
     labeled = settings["evaluation_split"] != "test"
@@ -572,7 +534,7 @@ def run(system, settings, output_dir, num_samples=None, resume=False, overwrite=
     done = {record["id"] for record in saved}
     pending = [(idx, s) for idx, s in enumerate(samples, 1) if question_id(s, idx) not in done]
 
-    runner = load_runner(system)
+    runner = load_runner(system, settings)
     llm = get_llm(settings)
     backend = build_backend(settings)
     work = (system, settings, runner, llm, backend, labeled, logger)
@@ -652,7 +614,6 @@ def run(system, settings, output_dir, num_samples=None, resume=False, overwrite=
         "usage": usage,
         "official_prediction_file": os.path.basename(prediction_path),
         "official_gold_file": os.path.basename(gold_path) if gold_path else None,
-        **protocol_fields(system, settings),
     }
 
     official = None
@@ -710,7 +671,7 @@ def main(argv=None):
                         help="Shorthand for --set dataset_source=...")
     parser.add_argument("--concurrency", type=int, help="Shorthand for --set concurrency=...")
     parser.add_argument("--set", dest="overrides", action="append", metavar="KEY=VALUE",
-                        help="Override any YAML setting, e.g. --set react_top_k=10 (repeatable)")
+                        help="Override any YAML setting, e.g. --set rerank_top_k=15 (repeatable)")
     restart = parser.add_mutually_exclusive_group()
     restart.add_argument("--resume", action="store_true",
                          help="Continue the run saved in --output-dir")
